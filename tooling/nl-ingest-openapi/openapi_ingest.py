@@ -1505,6 +1505,20 @@ def materialize_schema_projection(p, out_dir, secrets, oauth_ids=(),
     return True, record
 
 
+def probe_ssl_context():
+    """The TLS context for the absence probe, matched to what `nl-validator` trusts for the DELETE
+    itself: the default roots, plus every certificate in `NL_CA_FILE` when it is set (an
+    operator-pinned private CA, e.g. a Kubernetes cluster CA). `None` = urllib's default. A named
+    file that cannot be loaded raises — never a silent fallback to the default roots."""
+    ca_file = os.environ.get("NL_CA_FILE")
+    if not ca_file:
+        return None
+    import ssl
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=ca_file)
+    return context
+
+
 def materialize_absent_delete(p, out_dir, secrets, oauth_ids=(),
                               blob_threshold=BLOB_THRESHOLD_DEFAULT):
     """The live OBSERVATION gate for a path-parameterised DELETE documenting no 404
@@ -1526,7 +1540,11 @@ def materialize_absent_delete(p, out_dir, secrets, oauth_ids=(),
         headers[hname] = hvalue
     req = urllib.request.Request(probe_url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        context = probe_ssl_context()
+    except (OSError, ValueError) as e:
+        return False, f"absence probe: NL_CA_FILE unusable: {e}", None
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=context) as resp:
             probe_status = resp.status
     except urllib.error.HTTPError as e:
         probe_status = e.code

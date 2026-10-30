@@ -1289,6 +1289,32 @@ class MultiSchemeAuthGateTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
 
+class ProbeTrustTest(unittest.TestCase):
+    """The absence probe trusts what `nl-validator` trusts for the DELETE: `NL_CA_FILE` adds
+    operator-pinned roots (a cluster CA); unset leaves urllib's default; unusable is an error."""
+
+    TEST_CA = REPO_ROOT / "tooling" / "validator" / "fixtures" / "test-ca.pem"
+
+    def test_unset_means_the_default_context(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"NL_CA_FILE": ""}):
+            self.assertIsNone(oi.probe_ssl_context())
+
+    def test_ca_file_is_loaded_into_the_probe_context(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"NL_CA_FILE": str(self.TEST_CA)}):
+            ctx = oi.probe_ssl_context()
+        subjects = [dict(x[0] for x in c["subject"]).get("commonName")
+                    for c in ctx.get_ca_certs()]
+        self.assertIn("nl-validator test CA (NL_CA_FILE fixture)", subjects)
+
+    def test_unusable_ca_file_raises_rather_than_falling_back(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"NL_CA_FILE": "/nonexistent/nl-ca.pem"}):
+            with self.assertRaises(OSError):
+                oi.probe_ssl_context()
+
+
 if __name__ == "__main__":
     unittest.main()
 
