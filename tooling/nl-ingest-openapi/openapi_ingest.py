@@ -322,13 +322,24 @@ def str_concat_chain(tokens):
 
 def url_builder(base_var, path_template):
     """`str_concat base <path>` where <path> is the template with `{param}` refs replaced by their
-    variables and literal runs kept as string literals."""
+    values and literal runs kept as string literals.
+
+    A path parameter's value is caller data, so it is percent-encoded at RUN time by the
+    `url_encode` builtin, exactly like a query value: spliced raw, a value containing `/`, `?`,
+    `#` or `%` would address a different resource (a GCS object named `a/b` must be `/o/a%2Fb`).
+    The one exception is RFC 6570 reserved expansion, `{+name}`, whose meaning is that the value
+    may carry reserved characters such as `/` — it stays raw."""
     tokens = []
     for part in re.split(r"(\{[^}]+\})", path_template):
         if not part:
             continue
         m = re.fullmatch(r"\{([^}]+)\}", part)
-        tokens.append(b_var(_param_name(m.group(1))) if m else s_lit(part))
+        if not m:
+            tokens.append(s_lit(part))
+        elif m.group(1).startswith("+"):
+            tokens.append(b_var(_param_name(m.group(1))))
+        else:
+            tokens.append(curried_app(b_var("url_encode"), b_var(_param_name(m.group(1)))))
     if not tokens:  # a path that is only "/"— unusual, but keep it total
         return base_var
     return curried_app(b_var("str_concat"), base_var, str_concat_chain(tokens))

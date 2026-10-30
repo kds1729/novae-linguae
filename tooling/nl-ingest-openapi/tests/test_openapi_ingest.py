@@ -1289,6 +1289,40 @@ class MultiSchemeAuthGateTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
 
+class PathEncodingTest(unittest.TestCase):
+    """A path parameter's value is caller data: percent-encoded at run time like a query value,
+    so `a/b` cannot address a different resource. RFC 6570 `{+name}` stays raw by definition.
+    Evaluated for real (pure — the URL expression performs no effect)."""
+
+    def _url(self, template, args):
+        params = ["base"] + [m.lstrip("+") for m in __import__("re").findall(r"\{([^}]+)\}", template)]
+        body = {"kind": "lambda", "params": [{"name": oi._param_name(p)} for p in params],
+                "body": oi.url_builder(oi.b_var("base"), template)}
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / "body.json"
+            bp.write_text(json.dumps(body))
+            cmd = [str(VALIDATOR), "eval", str(bp)]
+            for i, v in enumerate(["https://svc.example"] + args):
+                ap = Path(td) / f"a{i}.json"
+                ap.write_text(json.dumps({"kind": "string", "value": v}))
+                cmd += ["--arg", str(ap)]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["value"]
+
+    def test_reserved_characters_in_a_path_value_are_encoded(self):
+        self.assertEqual(self._url("/b/{bucket}/o/{object}", ["bkt", "exports/a b?c#d"]),
+                         "https://svc.example/b/bkt/o/exports%2Fa%20b%3Fc%23d")
+
+    def test_unreserved_values_are_unchanged(self):
+        self.assertEqual(self._url("/items/{name}", ["gw6-never-created_1.x~"]),
+                         "https://svc.example/items/gw6-never-created_1.x~")
+
+    def test_reserved_expansion_stays_raw(self):
+        self.assertEqual(self._url("/v1/{+name}", ["projects/p/locations/l"]),
+                         "https://svc.example/v1/projects/p/locations/l")
+
+
 class ProbeTrustTest(unittest.TestCase):
     """The absence probe trusts what `nl-validator` trusts for the DELETE: `NL_CA_FILE` adds
     operator-pinned roots (a cluster CA); unset leaves urllib's default; unusable is an error."""
