@@ -723,10 +723,37 @@ fn plain_roundtrip(mut stream: std::net::TcpStream, req: &[u8]) -> Result<Vec<u8
     read_to_close(stream)
 }
 
+/// The trust roots for a TLS effect: the public web PKI, plus — when `NL_CA_FILE` names a PEM file —
+/// every certificate in it. That is how an operator lets an effect reach a service behind a private
+/// CA (a Kubernetes API server's cluster CA is the motivating case) without disabling verification:
+/// the extra roots are pinned by the operator, the server is still authenticated against them, and
+/// the request still carries its own credential. Operator configuration, like `--secret`, so it
+/// never enters a record or a trace. A named file that is unreadable or holds no certificate is an
+/// error, never a silent fallback to the public roots alone.
+fn tls_root_store() -> Result<rustls::RootCertStore> {
+    root_store_with(std::env::var("NL_CA_FILE").ok().as_deref())
+}
+
+fn root_store_with(ca_file: Option<&str>) -> Result<rustls::RootCertStore> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let Some(path) = ca_file.filter(|p| !p.is_empty()) else { return Ok(roots) };
+    let mut added = 0;
+    for cert in CertificateDer::pem_file_iter(path).map_err(|e| anyhow!("NL_CA_FILE {path}: {e}"))? {
+        let cert = cert.map_err(|e| anyhow!("NL_CA_FILE {path}: {e}"))?;
+        roots.add(cert).map_err(|e| anyhow!("NL_CA_FILE {path}: {e}"))?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(anyhow!("NL_CA_FILE {path}: no PEM certificate found"));
+    }
+    Ok(roots)
+}
+
 fn tls_roundtrip(host: &str, tcp: std::net::TcpStream, req: &[u8]) -> Result<Vec<u8>> {
     use std::io::Write;
     use std::sync::Arc;
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let roots = tls_root_store()?;
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("tls config: {e}"))?
@@ -2012,6 +2039,34 @@ mod tests {
 
     fn nat(n: i128) -> J {
         json!({ "kind": "nat", "value": n as i64 })
+    }
+
+    fn public_root_count() -> usize {
+        webpki_roots::TLS_SERVER_ROOTS.len()
+    }
+
+    #[test]
+    fn tls_roots_default_to_the_public_web_pki() {
+        assert_eq!(root_store_with(None).unwrap().len(), public_root_count());
+        assert_eq!(root_store_with(Some("")).unwrap().len(), public_root_count());
+    }
+
+    #[test]
+    fn nl_ca_file_adds_its_certificates_to_the_public_roots() {
+        let pem = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/test-ca.pem");
+        let roots = root_store_with(Some(pem.to_str().unwrap())).unwrap();
+        assert_eq!(roots.len(), public_root_count() + 1);
+    }
+
+    #[test]
+    fn nl_ca_file_that_cannot_be_used_is_an_error_not_a_fallback() {
+        let missing = root_store_with(Some("/nonexistent/nl-ca.pem")).unwrap_err().to_string();
+        assert!(missing.contains("NL_CA_FILE"), "{missing}");
+        let empty = std::env::temp_dir().join(format!("nl-ca-empty-{}.pem", std::process::id()));
+        std::fs::write(&empty, "not a certificate\n").unwrap();
+        let none = root_store_with(Some(empty.to_str().unwrap())).unwrap_err().to_string();
+        std::fs::remove_file(&empty).ok();
+        assert!(none.contains("no PEM certificate"), "{none}");
     }
 
     #[test]
