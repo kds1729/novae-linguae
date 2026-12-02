@@ -5,3 +5,4 @@
 //! effect boundary. Nothing here chooses or searches; it does exactly what its records say.
 
 pub mod planner;
+pub mod kitchen;

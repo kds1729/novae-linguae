@@ -933,6 +933,13 @@ fn val_to_json(v: &Val) -> Result<J> {
     })
 }
 
+/// A `Json`-typed value expression (`JObj`/`JStr`/… variants) as a plain `serde_json` tree, or
+/// `None` when the value is not Json-shaped. Used by nl-provision's kitchen to read a
+/// `Maybe Json` operation result.
+pub(crate) fn value_to_plain_json(v: &J) -> Option<J> {
+    val_to_json(&decode_value(v).ok()?).ok()
+}
+
 /// The longest one `sleep` call may pause a live evaluation (milliseconds).
 const SLEEP_MAX_MS: i128 = 60_000;
 
