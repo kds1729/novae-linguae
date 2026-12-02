@@ -1,6 +1,20 @@
 # Proposal 02 — a deterministic planner that `check-plan` grades
 
-- **Status:** proposed (design phase, 2026-11-12). Built at the start of phase 3 on the author's go.
+- **Status:** absorbed (2026-12-02). Proposed 2026-11-12; accepted on the author's go for phase 3 and built
+  the same day.
+- **As built.** The planner is `nl-provision plan`, not `nl-validator plan`: on the author's direction
+  (2026-12-02) everything provisioning-specific lives in a separate binary, `nl-provision`, built on the
+  validator's library; `check-plan` and the plan format stay in `nl-validator`. Input `{steps, readiness,
+  edges?}`; data edges are derived from the steps' `Later`/`LaterJson` arguments; `--wait-absent` (scrub)
+  follows every delete with a wait until absent and orders later `requires absent` through the wait. The plan's
+  operation steps keep their `refinements` overlay so `check-plan` can grade it (the design-phase plan records
+  dropped them). Named failures: `duplicate-label`, `ambiguous-ensures`, `no-readiness-declaration`,
+  `unknown-edge`, `dependency-cycle`. On the worked example's own expanded steps it reproduces `build.py`'s
+  waves exactly: six provisioning waves with the one wait, six scrub waves.
+- **Finding (from the cross-check).** With `--wait-absent`, scrub of the worked example stops
+  `no-readiness-declaration: sql-user`: the instance delete declares the database user absent (the cascade),
+  and no recipe says how to observe a `sql-user`. Every class a retire step ensures absent needs a probe
+  declaration; the phase-3 recipes carry one for each.
 - **Module:** [`gcp-provisioning-poc`](../../README.md)
 - **Addresses:** deferred item 10, gap 2 (decision 34); charter R15.
 - **Changes:** a new validator command, `nl-validator plan`, producing a `plan_` artifact from a set of

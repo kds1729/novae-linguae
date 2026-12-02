@@ -18,6 +18,10 @@ path = "src/bin/nl_ingest.rs"
 name = "nl-seal"
 path = "src/bin/nl_seal.rs"
 
+[[bin]]
+name = "nl-provision"
+path = "src/bin/nl_provision.rs"
+
 [lib]
 name = "nl_validator"
 path = "src/lib.rs"

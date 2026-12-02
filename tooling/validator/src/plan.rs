@@ -19,14 +19,14 @@ use serde_json::Value as J;
 use std::collections::HashMap;
 
 /// A ground resource: class + key values instantiated at a step's actual arguments.
-#[derive(Clone, PartialEq)]
-struct Ground {
-    class: String,
-    key: Vec<J>,
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Ground {
+    pub(crate) class: String,
+    pub(crate) key: Vec<J>,
 }
 
 impl Ground {
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let parts: Vec<String> = self.key.iter().map(crate::plan::render_value).collect();
         format!("{}({})", self.class, parts.join(", "))
     }
@@ -59,7 +59,7 @@ pub struct PlanReport {
     pub outcome: PlanOutcome,
 }
 
-fn lambda_params(body: &J) -> Option<Vec<String>> {
+pub(crate) fn lambda_params(body: &J) -> Option<Vec<String>> {
     if body.get("kind").and_then(|k| k.as_str()) != Some("lambda") {
         return None;
     }
@@ -107,7 +107,7 @@ fn key_arg<'a>(part: &J, params: &[String], args: &'a [J], by_name: &str) -> Res
 /// the argument, `lit` parts stand as themselves, `body-field` reads a top-level scalar of a JSON
 /// body argument. Errors (not verdicts): a key naming an unknown parameter, or reading a value
 /// known only at run time, is a malformed declaration, not a world question.
-fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
+pub(crate) fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
     let class = resource
         .get("class")
         .and_then(|c| c.as_str())
@@ -291,7 +291,7 @@ impl World {
     }
 }
 
-fn world_refinements(record: &J) -> Vec<J> {
+pub(crate) fn world_refinements(record: &J) -> Vec<J> {
     record
         .pointer("/signature/refinements")
         .and_then(|r| r.as_array())
