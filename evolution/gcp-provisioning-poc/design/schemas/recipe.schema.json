@@ -52,7 +52,7 @@
             "properties": { "path": { "type": "array", "items": { "type": ["string", "integer"] } }, "equals": { "$ref": "common.schema.json#/$defs/value_expression" } },
             "description": "Which value of which field of the probe's result means `ready` (a database `state` equal to `RUNNABLE`)."
           },
-          "limit_seconds": { "type": "integer", "minimum": 1, "description": "The wait obligation's time limit; a wait step that exceeds it is a named failure (decision 34)." }
+          "interval_seconds": { "type": "integer", "minimum": 1, "description": "How often the wait polls the probe (default 15; added in phase 3, so a fast stand-in cloud does not wait at a real cloud's pace)." }, "limit_seconds": { "type": "integer", "minimum": 1, "description": "The wait obligation's time limit; a wait step that exceeds it is a named failure (decision 34)." }
         }
       },
       "description": "How readiness is observed per resource class (design/proposals/01-ready-state.md). The planner turns a `ready` requirement no step ensures into a wait step over this probe (design/proposals/03-wait-steps.md)."

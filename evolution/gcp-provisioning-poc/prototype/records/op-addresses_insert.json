@@ -1,0 +1,95 @@
+{
+ "schema_version": "0.2.0",
+ "name_hints": [
+  "addresses_insert"
+ ],
+ "signature": {
+  "type": {
+   "kind": "fn",
+   "params": [
+    {
+     "kind": "builtin",
+     "name": "string"
+    },
+    {
+     "kind": "builtin",
+     "name": "string"
+    },
+    {
+     "kind": "builtin",
+     "name": "string"
+    }
+   ],
+   "result": {
+    "kind": "record",
+    "fields": [
+     {
+      "name": "body",
+      "type": {
+       "kind": "builtin",
+       "name": "string"
+      }
+     },
+     {
+      "name": "status",
+      "type": {
+       "kind": "builtin",
+       "name": "int"
+      }
+     }
+    ]
+   }
+  },
+  "refinements": [],
+  "effects": [
+   "net.write"
+  ],
+  "capabilities": [],
+  "terminates": "always"
+ },
+ "examples": [
+  {
+   "args": [
+    {
+     "kind": "string",
+     "value": "http://127.0.0.1:18878"
+    },
+    {
+     "kind": "string",
+     "value": "example"
+    },
+    {
+     "kind": "string",
+     "value": "{}"
+    }
+   ],
+   "result": {
+    "kind": "record",
+    "fields": [
+     {
+      "name": "body",
+      "value": {
+       "kind": "string",
+       "value": "{\"error\": {\"code\": 400, \"message\": \"the body names no resource\"}}"
+      }
+     },
+     {
+      "name": "status",
+      "value": {
+       "kind": "int",
+       "value": 400
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "intent_tags": [
+  "io",
+  "io/network/http"
+ ],
+ "derived_from": null,
+ "supersedes": null,
+ "body_hash": "expr_fb43a1aa8a2d53cf6324ffca68b76f302f14e140a29de02dbf54a0e77f0e08d4",
+ "hash": "fn_9978013e28c7a33001bd988b204b4d339d25b5c3d08b76884c807aeda6ba60e1"
+}

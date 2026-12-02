@@ -206,6 +206,30 @@ target/release/nl-validator canonicalize ../../spec/examples/map.json | xxd | he
 
 ---
 
+## nl-provision — declarative infrastructure provisioning
+
+The provisioning mechanism of [`evolution/gcp-provisioning-poc`](../../evolution/gcp-provisioning-poc/),
+in its own binary on this crate's library. The language-level pieces it relies on stay in `nl-validator`:
+`check-plan` (with `ready`, wait steps, refinement overlays, run-time arguments and waves) and the `secret`
+type. Built with the rest: `target/release/nl-provision`.
+
+```
+nl-provision plan      --input steps.json [--wait-absent] [--out plan.json]      # the planner: waves, waits, assumptions
+nl-provision run-plan  --plan plan.json --records DIR [--grant …] [--secret …]   # the kitchen: a PLAN-SOUND plan, run
+nl-provision provision --needs needs_… --plate plate_… --instance inst_… --records DIR [--grant …] [--secret …]
+nl-provision scrub     --receipt rcpt_… --records DIR [--grant …] [--secret …]
+nl-provision audit     --receipt rcpt_… --records DIR [--grant …] [--secret …]
+```
+
+`provision` takes exactly three content addresses and derives everything else: coverage (need ∧ profile
+over each dish's `provides`, typed wires), the instance check, expansion of every recipe into grounded
+steps, the plan, `check-plan`, the kitchen, and a receipt published into `--records`. `scrub` tears down
+what a receipt records, in reverse dependency order, observing every delete; it never deletes a resource
+the receipt did not record. `audit` probes every recorded resource. Each stops by name before any effect
+when a record does not resolve, cover or check. The phase-3 gate
+([`prototype/gate.py`](../../evolution/gcp-provisioning-poc/prototype/gate.py)) runs all of it against
+the fake service.
+
 ## nl-ingest — Rust source → function records
 
 `nl-ingest` reads one or more `.rs` files, finds every public top-level `pub fn`, and emits one Nova Lingua v0.1 function record per function as compact JSON (JSONL — one object per line).

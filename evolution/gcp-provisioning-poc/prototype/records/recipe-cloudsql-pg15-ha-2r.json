@@ -1,0 +1,724 @@
+{
+ "kind": "recipe",
+ "schema_version": "0.1.0",
+ "components": [],
+ "operations": [
+  {
+   "id": "inst-insert",
+   "target": "fn_74dc9ac197263c3800c088f4325e83bc38079a44d3a7f6b19784e38a045fafbd",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "input",
+       "name": "name"
+      },
+      "region": {
+       "kind": "input-at",
+       "name": "regions",
+       "index": 0
+      },
+      "databaseVersion": {
+       "kind": "lit",
+       "value": {
+        "kind": "string",
+        "value": "POSTGRES_15"
+       }
+      },
+      "availabilityType": {
+       "kind": "lit",
+       "value": {
+        "kind": "string",
+        "value": "REGIONAL"
+       }
+      },
+      "privateNetwork": {
+       "kind": "wire",
+       "name": "network",
+       "field": "self_link"
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "psa-connection",
+      "key": [
+       {
+        "kind": "wire",
+        "name": "network",
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "ip",
+     "path": [
+      "ipAddresses",
+      0,
+      "ipAddress"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "replica-insert",
+   "target": "fn_74dc9ac197263c3800c088f4325e83bc38079a44d3a7f6b19784e38a045fafbd",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "derive",
+       "from": "name",
+       "suffix": "-replica"
+      },
+      "region": {
+       "kind": "input-at",
+       "name": "regions",
+       "index": 1
+      },
+      "masterInstanceName": {
+       "kind": "input",
+       "name": "name"
+      },
+      "databaseVersion": {
+       "kind": "lit",
+       "value": {
+        "kind": "string",
+        "value": "POSTGRES_15"
+       }
+      },
+      "privateNetwork": {
+       "kind": "wire",
+       "name": "network",
+       "field": "self_link"
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "ready"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ]
+  },
+  {
+   "id": "secret-create",
+   "target": "fn_a877fe3928d2c2437c0624d388c154ebe27c11731c5cd8f8286d8d58e1407f6a",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "derive",
+       "from": "name",
+       "suffix": "-cred"
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "secret",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ]
+  },
+  {
+   "id": "secret-version",
+   "target": "fn_f989dbf3f819ddb39d2395812c67120faf179b3866f5eb03c4baf3792283aa46",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "derive",
+     "from": "name",
+     "suffix": "-cred"
+    },
+    {
+     "kind": "secret",
+     "generate": {
+      "length": 32
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "secret",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-cred"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "secret-version",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-cred"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "version",
+     "path": [
+      "selfLink"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "user-insert",
+   "target": "fn_37d20d4fa89d79901758f4d80ec5125b9704b855ebe423c588a51377a57fec2b",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "input",
+     "name": "name"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "lit",
+       "value": {
+        "kind": "string",
+        "value": "app"
+       }
+      },
+      "password": {
+       "kind": "secret",
+       "generate": {
+        "length": 32
+       }
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "ready"
+    },
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "secret-version",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-cred"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "sql-user",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       },
+       {
+        "kind": "lit",
+        "value": {
+         "kind": "string",
+         "value": "app"
+        }
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ]
+  }
+ ],
+ "retire": [
+  {
+   "id": "replica-delete",
+   "target": "fn_ecd094e0902d7ba92f07ce3fd056b9fb6484865a482f140ccd86c8f17ff56024",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "derive",
+     "from": "name",
+     "suffix": "-replica"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-replica"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  },
+  {
+   "id": "inst-delete",
+   "target": "fn_ecd094e0902d7ba92f07ce3fd056b9fb6484865a482f140ccd86c8f17ff56024",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "input",
+     "name": "name"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-replica"
+       }
+      ]
+     },
+     "state": "absent"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "sql-user",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       },
+       {
+        "kind": "lit",
+        "value": {
+         "kind": "string",
+         "value": "app"
+        }
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  },
+  {
+   "id": "secret-delete",
+   "target": "fn_a9ff87df6d93c045d690ec27332b244f7dd24bc29266df35e2f1f9671a975f5c",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "derive",
+     "from": "name",
+     "suffix": "-cred"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "secret",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-cred"
+       }
+      ]
+     },
+     "state": "absent"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "secret-version",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-cred"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  }
+ ],
+ "readiness": [
+  {
+   "class": "sql-instance",
+   "probe": "fn_6687dc6a34e75e4f7a9211d9d83f748b0a5606edf9656d9dad525b5aa99aa564",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "RUNNABLE"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  },
+  {
+   "class": "sql-user",
+   "probe": "fn_45a413f8dc10c1a8df4432089f8972eafd7dc479bc16c780320d88218dcba7c0",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    },
+    {
+     "kind": "resource-key",
+     "index": 1
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "READY"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  },
+  {
+   "class": "secret",
+   "probe": "fn_df81913420d15033e18c7f93447b4acb2a3d2c46884cc54519fc8ec32d1cf26a",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "ACTIVE"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  },
+  {
+   "class": "secret-version",
+   "probe": "fn_efc9631a3099be88117b63914d0d2d927d65e2b3909276c264d80c3f045d3fb8",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "ENABLED"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  }
+ ],
+ "create_only": [
+  "engine",
+  "major",
+  "regions"
+ ],
+ "outputs": [
+  {
+   "name": "endpoint",
+   "from": {
+    "kind": "record",
+    "fields": {
+     "instance": {
+      "kind": "input",
+      "name": "name"
+     },
+     "host": {
+      "kind": "operation-output",
+      "operation": "inst-insert",
+      "output": "ip"
+     },
+     "port": {
+      "kind": "lit",
+      "value": {
+       "kind": "nat",
+       "value": 5432
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "credential",
+   "from": {
+    "kind": "record",
+    "fields": {
+     "store": {
+      "kind": "lit",
+      "value": {
+       "kind": "string",
+       "value": "secret-manager"
+      }
+     },
+     "name": {
+      "kind": "derive",
+      "from": "name",
+      "suffix": "-cred"
+     },
+     "version": {
+      "kind": "operation-output",
+      "operation": "secret-version",
+      "output": "version"
+     }
+    }
+   }
+  }
+ ],
+ "hash": "rcp_5537876426eea06508d25c9ffa84dc0c4216bc53269fa562c88f9cbe2e7d76c7"
+}

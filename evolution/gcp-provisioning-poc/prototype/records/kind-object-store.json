@@ -1,0 +1,36 @@
+{
+ "kind": "kind",
+ "schema_version": "0.1.0",
+ "name": "object-store",
+ "attributes": {
+  "kind": "record",
+  "fields": [
+   {
+    "name": "public_read",
+    "type": {
+     "kind": "builtin",
+     "name": "bool"
+    }
+   },
+   {
+    "name": "versioning",
+    "type": {
+     "kind": "builtin",
+     "name": "bool"
+    }
+   }
+  ]
+ },
+ "attribute_docs": [
+  {
+   "name": "public_read",
+   "doc": "anonymous reads allowed"
+  },
+  {
+   "name": "versioning",
+   "doc": "overwrites keep the previous version"
+  }
+ ],
+ "supersedes": null,
+ "hash": "kind_7914fcccba9480a3df14d63973ed65dbee6bdcc9cc01ae53a766d110af1aec3a"
+}

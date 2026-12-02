@@ -1,0 +1,57 @@
+{
+ "kind": "dish",
+ "schema_version": "0.1.0",
+ "name_hints": [
+  "gcs_versioned_private"
+ ],
+ "of_kind": "kind_7914fcccba9480a3df14d63973ed65dbee6bdcc9cc01ae53a766d110af1aec3a",
+ "provides": {
+  "kind": "record",
+  "fields": [
+   {
+    "name": "public_read",
+    "value": {
+     "kind": "bool",
+     "value": false
+    }
+   },
+   {
+    "name": "versioning",
+    "value": {
+     "kind": "bool",
+     "value": true
+    }
+   }
+  ]
+ },
+ "inputs": {
+  "names": [
+   {
+    "name": "name"
+   }
+  ],
+  "placements": [
+   {
+    "name": "project",
+    "placement": "project"
+   },
+   {
+    "name": "region",
+    "placement": "region"
+   }
+  ],
+  "wires": []
+ },
+ "outputs": [
+  {
+   "name": "bucket",
+   "type": {
+    "kind": "ref",
+    "target": "type_10597d739b580bf4793f639ea634db68885d3981f469dce9387591d019aa4a10"
+   }
+  }
+ ],
+ "recipe": "rcp_ea4343b02bbe7a599fffdc2ec030b19c403bb80d954001046db41b372b980589",
+ "supersedes": null,
+ "hash": "dish_31e5a65a00732e3c95fd0d6df229de58ed4420601014c2dda0800426cb07b9ac"
+}

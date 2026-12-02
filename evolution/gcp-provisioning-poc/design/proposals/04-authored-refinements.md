@@ -1,6 +1,10 @@
 # Proposal 04 — authored world refinements in the recipe, and the proposed-refinement path
 
-- **Status:** proposed (design phase, 2026-11-12). Built at the start of phase 3 on the author's go.
+- **Status:** accepted, partly absorbed (2026-12-02). Rules 1 and 2 are built: a plan step's `refinements`
+  overlay in `spec/plan.schema.json` and `check-plan` (key parts `lit`, `arg`, `body-field` by `arg`), filled
+  from the recipe by `nl-provision`'s expansion and exercised by the phase-3 gate. Rule 3, the
+  `proposed-refinement` statement, is not built: nothing in phase 3 publishes statements, and it waits for
+  the first live failure whose trace names a missing requires.
 - **Module:** [`gcp-provisioning-poc`](../../README.md)
 - **Addresses:** deferred item 10, gap 4 (decision 34); `spec/world-state.md` "Deliberately out of v0.1:
   ingestion … world refinements are authored".

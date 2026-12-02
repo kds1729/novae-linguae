@@ -312,12 +312,27 @@ pub fn plan(input: &PlanInput) -> Result<Planned> {
             lines.push(format!("data   {dep} -> {l}"));
         }
     }
+    // A hint from a step also covers the waits that observe it: "retire A before B" means A's
+    // resources are confirmed gone before B starts, not merely that A's delete call returned.
+    let waits_after: BTreeMap<String, Vec<String>> = edges
+        .iter()
+        .filter(|(_, w)| w.starts_with("wait/") && nodes.get(w).and_then(|n| n.get("kind")).and_then(|k| k.as_str()) == Some("wait"))
+        .fold(BTreeMap::new(), |mut m, (a, w)| {
+            m.entry(a.clone()).or_insert_with(Vec::new).push(w.clone());
+            m
+        });
     for (a, b) in &input.edges {
         if !nodes.contains_key(a) || !nodes.contains_key(b) {
             return Err(anyhow!("unknown-edge: hint {a} -> {b} names a step that does not exist"));
         }
         edges.insert((a.clone(), b.clone()));
         lines.push(format!("hint   {a} -> {b}"));
+        for w in waits_after.get(a).cloned().unwrap_or_default() {
+            if &w != b {
+                edges.insert((w.clone(), b.clone()));
+                lines.push(format!("hint   {w} -> {b}  (the wait observing {a})"));
+            }
+        }
     }
 
     // Waves: Kahn's algorithm; within a wave, label order.

@@ -54,6 +54,24 @@ The GW14 surface (spec/expressiveness.md — response headers) is the piece the 
 A client that drops response headers cannot find a POSTed thing at all — the documented 200
 on the follow-up GET proves the Location header was read.
 
+The CLOUD surface (evolution/gcp-provisioning-poc phase 3) is a small GCP-shaped resource API, the
+stand-in a provisioning run provisions and scrubs with no real cloud. Bearer-authed; every path is
+/cloud/v1/projects/{project}/... and resources are client-named:
+
+    POST   .../{collection}                  create from the JSON body's `name` (409 if it exists)
+    GET    .../{collection}/{name}           200 + the resource (with `state`), or 404
+    DELETE .../{collection}/{name}           200, or 404, or 400 while something depends on it
+    POST   .../sqlInstances/{i}/users        a database user (instance must be RUNNABLE)
+    POST   .../secrets/{s}/versions          a secret version; GET .../versions/latest reads it
+
+Collections: networks, addresses, connections, sqlInstances, secrets, buckets, services. Creates
+check their references (an instance needs a private-service connection on its network; a replica
+needs a RUNNABLE primary; a user needs a RUNNABLE instance). sqlInstances and services report a
+pending state for --cloud-polls reads before RUNNABLE/READY, and an sqlInstance DELETE leaves it
+DELETING for as many reads before it is gone. A user's password must equal the payload of some
+secret version in the project, and nothing may carry an unsubstituted `{{...}}` placeholder: a run
+passes only if one generated secret reached both calls and was substituted at the boundary.
+
 The GW15 surface (pagination — a zero-pull: no new builtin, the Link header is DATA):
 
     GET /list?page=N        three fixed pages (N in 1..3), unauthenticated; pages 1-2 carry an
@@ -278,6 +296,8 @@ class Handler(BaseHTTPRequestHandler):
     notes = {}
     rpc_items = {k: dict(v) for k, v in _RPC_FIXED_ITEMS.items()}
     cc_resources = {}   # (TypeName, Identifier) -> properties dict
+    cloud = {}          # path tuple -> resource dict (the CLOUD surface)
+    cloud_polls = 2     # reads a pending resource stays pending (create) or DELETING (delete)
     cc_requests = {}    # RequestToken -> {"op", "TypeName", "Identifier", "polls_left"}
     cc_polls = 2        # status reads before a request completes
     cc_retry_after = 1.0  # seconds the RetryAfter hint lies ahead of the clock
@@ -443,7 +463,161 @@ class Handler(BaseHTTPRequestHandler):
             items.update({k: dict(v) for k, v in _RPC_FIXED_ITEMS.items()})
             self._reply(200, json.dumps({"cleared": n}).encode())
 
+
+    # ---- the CLOUD surface (gcp-provisioning-poc phase 3) ----------------------------------
+
+    _CLOUD_PENDING = {"sqlInstances": ("PENDING_CREATE", "RUNNABLE"), "services": ("DEPLOYING", "READY")}
+    _CLOUD_STATE = {"networks": "READY", "addresses": "RESERVED", "connections": "ACTIVE",
+                    "secrets": "ACTIVE", "buckets": "READY", "users": "READY", "versions": "ENABLED"}
+
+    def _cloud_err(self, status, msg):
+        self._reply(status, json.dumps({"error": {"code": status, "message": msg}}).encode())
+
+    def _cloud_link(self, key):
+        host = self.headers.get("Host") or "127.0.0.1"
+        return f"http://{host}/cloud/v1/" + "/".join(key)
+
+    def _cloud_find(self, project, coll, pred):
+        return [r for k, r in self.cloud.items() if k[:2] == ("projects", project) and len(k) == 4 and k[2] == coll and pred(r)]
+
+    def _cloud_view(self, key):
+        """A GET's view: pending resources advance one read; a DELETING one disappears at 0."""
+        r = self.cloud[key]
+        if r.get("_polls", 0) > 0:
+            r["_polls"] -= 1
+            if r["_polls"] == 0:
+                if r["state"] == "DELETING":
+                    self._cloud_drop(key)
+                    return None
+                r["state"] = r.pop("_final")
+        return {k: v for k, v in r.items() if not k.startswith("_")}
+
+    def _cloud_drop(self, key):
+        for k in [k for k in self.cloud if k[:len(key)] == key]:
+            del self.cloud[k]
+
+    def _cloud(self, method):
+        if not self._authed():
+            return
+        parts = [p for p in urlparse(self.path).path.split("/")[3:] if p]  # after /cloud/v1/
+        if len(parts) < 3 or parts[0] != "projects":
+            return self._cloud_err(404, "no such path")
+        project = parts[1]
+        body = {}
+        if method == "POST":
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"
+            if b"{{" in raw:
+                return self._cloud_err(400, "the request carries an unsubstituted {{...}} placeholder")
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                return self._cloud_err(400, "body is not JSON")
+        if method == "POST" and len(parts) % 2 == 1:
+            return self._cloud_create(project, tuple(parts), body)
+        if len(parts) % 2 == 0:
+            key = tuple(parts)
+            if key[-1] == "latest" and key[-2] == "versions":
+                vs = sorted((k for k in self.cloud if k[:-1] == key[:-1]), key=lambda k: int(k[-1]))
+                key = vs[-1] if vs else key
+            if key not in self.cloud:
+                return self._cloud_err(404, f"{'/'.join(parts[2:])} not found")
+            if method == "GET":
+                view = self._cloud_view(key)
+                if view is None:
+                    return self._cloud_err(404, f"{'/'.join(parts[2:])} not found")
+                return self._reply(200, json.dumps(view).encode())
+            if method == "DELETE":
+                return self._cloud_delete(project, key)
+        return self._cloud_err(405, "method not allowed here")
+
+    def _cloud_create(self, project, coll_key, body):
+        coll = coll_key[-1]
+        if coll == "versions":
+            if coll_key[:-1] not in self.cloud:
+                return self._cloud_err(404, "secret not found")
+            n = 1 + sum(1 for k in self.cloud if k[:-1] == coll_key)
+            name = str(n)
+        else:
+            name = body.get("name")
+            if not isinstance(name, str) or not name:
+                return self._cloud_err(400, "the body names no resource")
+        key = coll_key + (name,)
+        if key in self.cloud:
+            return self._cloud_err(409, f"{coll}/{name} already exists")
+        net = lambda link: link in {r["selfLink"] for r in self._cloud_find(project, "networks", lambda r: True)}
+        if coll == "addresses" and not net(body.get("network")):
+            return self._cloud_err(400, "network not found")
+        if coll == "connections":
+            if not net(body.get("network")):
+                return self._cloud_err(400, "network not found")
+            if not self._cloud_find(project, "addresses", lambda r: r["name"] == body.get("reservedPeeringRange")):
+                return self._cloud_err(400, "reserved range not found")
+        if coll == "sqlInstances":
+            if body.get("masterInstanceName"):
+                m = self.cloud.get(("projects", project, "sqlInstances", body["masterInstanceName"]))
+                if not m or m["state"] != "RUNNABLE":
+                    return self._cloud_err(400, "primary instance is not RUNNABLE")
+            elif not self._cloud_find(project, "connections", lambda r: r["network"] == body.get("privateNetwork")):
+                return self._cloud_err(400, "no private service connection on the network")
+        if coll == "users":
+            inst = self.cloud.get(coll_key[:-1])
+            if not inst or inst["state"] != "RUNNABLE":
+                return self._cloud_err(400, "instance is not RUNNABLE")
+            payloads = {r.get("payload") for k, r in self.cloud.items() if k[:2] == ("projects", project) and len(k) == 6 and k[4] == "versions"}
+            if body.get("password") not in payloads:
+                return self._cloud_err(400, "the password matches no secret version in the project")
+        if coll == "services" and not net(body.get("network")):
+            return self._cloud_err(400, "network not found")
+        r = dict(body)
+        r.pop("password", None)
+        r["name"] = name
+        r["kind"] = f"fake#{coll}"
+        r["selfLink"] = self._cloud_link(key)
+        if coll in self._CLOUD_PENDING:
+            r["state"], r["_final"] = self._CLOUD_PENDING[coll]
+            r["_polls"] = self.cloud_polls
+        else:
+            r["state"] = self._CLOUD_STATE.get(coll, "READY")
+        if coll == "sqlInstances":
+            r["ipAddresses"] = [{"ipAddress": f"10.42.0.{3 + len(self._cloud_find(project, 'sqlInstances', lambda r: True))}"}]
+        if coll == "services":
+            r["uri"] = f"https://{name}.fake.run.app"
+        if coll == "versions":
+            r["payload"] = (body.get("payload") or {}).get("data")
+        self.cloud[key] = r
+        out = {k: v for k, v in r.items() if not k.startswith("_") and k != "payload"}
+        self._reply(200, json.dumps(out).encode())
+
+    def _cloud_delete(self, project, key):
+        coll = key[-2]
+        r = self.cloud[key]
+        if r.get("state") == "DELETING":
+            return self._reply(200, json.dumps({"name": r["name"], "state": "DELETING"}).encode())
+        link = r.get("selfLink")
+        blockers = []
+        if coll == "networks":
+            blockers = [x["name"] for c in ("addresses", "connections", "sqlInstances", "services")
+                        for x in self._cloud_find(project, c, lambda x: link in (x.get("network"), x.get("privateNetwork")))]
+        if coll == "addresses":
+            blockers = [x["name"] for x in self._cloud_find(project, "connections", lambda x: x.get("reservedPeeringRange") == r["name"])]
+        if coll == "connections":
+            blockers = [x["name"] for x in self._cloud_find(project, "sqlInstances", lambda x: x.get("privateNetwork") == r.get("network"))]
+        if coll == "sqlInstances":
+            blockers = [x["name"] for x in self._cloud_find(project, "sqlInstances", lambda x: x.get("masterInstanceName") == r["name"])]
+        if blockers:
+            return self._cloud_err(400, f"{coll}/{r['name']} is in use by {', '.join(sorted(blockers))}")
+        if coll == "sqlInstances" and self.cloud_polls > 0:
+            # Its users go with the delete call; the instance itself lingers as DELETING.
+            for k in [k for k in self.cloud if len(k) > len(key) and k[:len(key)] == key]:
+                del self.cloud[k]
+            r["state"], r["_polls"] = "DELETING", self.cloud_polls
+            return self._reply(200, json.dumps({"name": r["name"], "state": "DELETING"}).encode())
+        self._cloud_drop(key)
+        self._reply(200, json.dumps({"name": r["name"], "state": "DELETED"}).encode())
+
     def do_POST(self):
+        if self.path.startswith("/cloud/"):
+            return self._cloud("POST")
         if self.path == "/rpc":
             self._rpc()
             return
@@ -581,6 +755,8 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, json.dumps({"data": data}).encode())
 
     def do_GET(self):
+        if self.path.startswith("/cloud/"):
+            return self._cloud("GET")
         if self.path.startswith("/graphql"):
             qs = parse_qs(urlparse(self.path).query)
             variables = qs.get("variables", ["{}"])[0]
@@ -676,6 +852,8 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(404, b'{"error":"no such item"}')
 
     def do_DELETE(self):
+        if self.path.startswith("/cloud/"):
+            return self._cloud("DELETE")
         if not self._authed():
             return
         if self.path.startswith("/things/"):
@@ -716,6 +894,8 @@ def main():
                     help="Cloud Control stand-in: status reads before an asynchronous request reaches SUCCESS")
     ap.add_argument("--cc-retry-after", type=float, default=1.0,
                     help="Cloud Control stand-in: seconds the RetryAfter hint lies ahead of the clock")
+    ap.add_argument("--cloud-polls", type=int, default=2,
+                    help="CLOUD surface: reads a pending resource stays pending (and a deleting instance stays DELETING)")
     ap.add_argument("--log", action="store_true",
                     help="print one line per request on stderr (so a live gate or an orchestrate "
                          "run can be seen arriving); quiet by default")
@@ -726,6 +906,7 @@ def main():
     Handler.oauth_client = tuple(args.oauth_client.split(":", 1))
     Handler.cc_polls = args.cc_polls
     Handler.cc_retry_after = args.cc_retry_after
+    Handler.cloud_polls = args.cloud_polls
     HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
 

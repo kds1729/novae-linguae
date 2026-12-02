@@ -1,0 +1,95 @@
+{
+ "schema_version": "0.2.0",
+ "name_hints": [
+  "networks_get"
+ ],
+ "signature": {
+  "type": {
+   "kind": "fn",
+   "params": [
+    {
+     "kind": "builtin",
+     "name": "string"
+    },
+    {
+     "kind": "builtin",
+     "name": "string"
+    },
+    {
+     "kind": "builtin",
+     "name": "string"
+    }
+   ],
+   "result": {
+    "kind": "record",
+    "fields": [
+     {
+      "name": "body",
+      "type": {
+       "kind": "builtin",
+       "name": "string"
+      }
+     },
+     {
+      "name": "status",
+      "type": {
+       "kind": "builtin",
+       "name": "int"
+      }
+     }
+    ]
+   }
+  },
+  "refinements": [],
+  "effects": [
+   "net.read"
+  ],
+  "capabilities": [],
+  "terminates": "always"
+ },
+ "examples": [
+  {
+   "args": [
+    {
+     "kind": "string",
+     "value": "http://127.0.0.1:18878"
+    },
+    {
+     "kind": "string",
+     "value": "example"
+    },
+    {
+     "kind": "string",
+     "value": "never-created"
+    }
+   ],
+   "result": {
+    "kind": "record",
+    "fields": [
+     {
+      "name": "body",
+      "value": {
+       "kind": "string",
+       "value": "{\"error\": {\"code\": 404, \"message\": \"networks/never-created not found\"}}"
+      }
+     },
+     {
+      "name": "status",
+      "value": {
+       "kind": "int",
+       "value": 404
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "intent_tags": [
+  "io",
+  "io/network/http"
+ ],
+ "derived_from": null,
+ "supersedes": null,
+ "body_hash": "expr_df105e520780f9f85e461c6668623eb20fe4f6490c4df8aa25641f0c940ff0cf",
+ "hash": "fn_74e9fc277bcf527c2a374d8db8c28bb3ab2315baf8cf94dbc0e97f3c9a89da70"
+}

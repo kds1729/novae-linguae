@@ -6,3 +6,4 @@
 
 pub mod planner;
 pub mod kitchen;
+pub mod command;

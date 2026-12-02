@@ -1,0 +1,204 @@
+{
+ "kind": "lambda",
+ "params": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "project"
+  },
+  {
+   "name": "body"
+  }
+ ],
+ "body": {
+  "kind": "app",
+  "fn": {
+   "kind": "app",
+   "fn": {
+    "kind": "app",
+    "fn": {
+     "kind": "app",
+     "fn": {
+      "kind": "var",
+      "name": "http"
+     },
+     "args": [
+      {
+       "kind": "lit",
+       "value": {
+        "kind": "string",
+        "value": "POST"
+       }
+      }
+     ]
+    },
+    "args": [
+     {
+      "kind": "app",
+      "fn": {
+       "kind": "app",
+       "fn": {
+        "kind": "var",
+        "name": "str_concat"
+       },
+       "args": [
+        {
+         "kind": "app",
+         "fn": {
+          "kind": "app",
+          "fn": {
+           "kind": "var",
+           "name": "str_concat"
+          },
+          "args": [
+           {
+            "kind": "app",
+            "fn": {
+             "kind": "app",
+             "fn": {
+              "kind": "var",
+              "name": "str_concat"
+             },
+             "args": [
+              {
+               "kind": "app",
+               "fn": {
+                "kind": "app",
+                "fn": {
+                 "kind": "var",
+                 "name": "str_concat"
+                },
+                "args": [
+                 {
+                  "kind": "var",
+                  "name": "base"
+                 }
+                ]
+               },
+               "args": [
+                {
+                 "kind": "lit",
+                 "value": {
+                  "kind": "string",
+                  "value": "/cloud/v1/projects/"
+                 }
+                }
+               ]
+              }
+             ]
+            },
+            "args": [
+             {
+              "kind": "var",
+              "name": "project"
+             }
+            ]
+           }
+          ]
+         },
+         "args": [
+          {
+           "kind": "lit",
+           "value": {
+            "kind": "string",
+            "value": "/"
+           }
+          }
+         ]
+        }
+       ]
+      },
+      "args": [
+       {
+        "kind": "lit",
+        "value": {
+         "kind": "string",
+         "value": "sqlInstances"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "args": [
+    {
+     "kind": "app",
+     "fn": {
+      "kind": "app",
+      "fn": {
+       "kind": "app",
+       "fn": {
+        "kind": "var",
+        "name": "map_put"
+       },
+       "args": [
+        {
+         "kind": "lit",
+         "value": {
+          "kind": "string",
+          "value": "Authorization"
+         }
+        }
+       ]
+      },
+      "args": [
+       {
+        "kind": "lit",
+        "value": {
+         "kind": "string",
+         "value": "Bearer {{secret:cloud_token}}"
+        }
+       }
+      ]
+     },
+     "args": [
+      {
+       "kind": "app",
+       "fn": {
+        "kind": "app",
+        "fn": {
+         "kind": "app",
+         "fn": {
+          "kind": "var",
+          "name": "map_put"
+         },
+         "args": [
+          {
+           "kind": "lit",
+           "value": {
+            "kind": "string",
+            "value": "Content-Type"
+           }
+          }
+         ]
+        },
+        "args": [
+         {
+          "kind": "lit",
+          "value": {
+           "kind": "string",
+           "value": "application/json"
+          }
+         }
+        ]
+       },
+       "args": [
+        {
+         "kind": "var",
+         "name": "map_empty"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "args": [
+   {
+    "kind": "var",
+    "name": "body"
+   }
+  ]
+ }
+}

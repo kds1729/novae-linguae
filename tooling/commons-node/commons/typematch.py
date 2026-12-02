@@ -65,6 +65,7 @@ CANONICAL_BUILTIN_TYPES = {
     "type_3b3b8b1f53949db41093ee9b1c0f4dcbc1f3a1f42709c74696003b12852bdb31": "Map",
     "type_f3eb4818dadd6007076c8e67ce802da51d9fce4b7c13f61b3ab4b3b8d85a2d41": "Set",
     "type_abc8af97d1ba996b2513e016b2142c8068dae7e026f671eb8f7661cb2c920ec2": "Json",
+    "type_4e137fbc29234e24d069a3e574cc9e068b206ff2d052a31ca6e3f4979b16e7f9": "secret",
 }
 
 

@@ -217,12 +217,14 @@ fn resolve_body<'a>(target: &str, records: &BTreeMap<String, J>, bodies: &'a BTr
     Ok((name, body))
 }
 
-/// Execute a plan. Refuses (an error, before any effect) a plan that is not PLAN-SOUND or that
-/// still rests on assumptions: those must be observed by the provisioning command first.
+/// Execute a plan. Refuses (an error, before any effect) a plan that is not PLAN-SOUND, or that
+/// rests on assumptions the caller has not observed (`assumptions_observed`: the provisioning
+/// command probes every assumption before it calls the kitchen).
 pub fn run_plan(
     plan: &J,
     records: &std::collections::HashMap<String, J>,
     bodies: &std::collections::HashMap<String, J>,
+    assumptions_observed: bool,
     world: &mut World,
 ) -> Result<RunReport> {
     let report = crate::check_plan(plan, records, bodies)?;
@@ -231,7 +233,7 @@ pub fn run_plan(
         crate::PlanOutcome::Unverifiable(m) => return Err(anyhow!("refused: the plan is UNVERIFIABLE ({})", m.join("; "))),
         crate::PlanOutcome::Rejected(m) => return Err(anyhow!("refused: the plan is REJECTED ({m})")),
     }
-    if plan.get("assume").and_then(|a| a.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+    if !assumptions_observed && plan.get("assume").and_then(|a| a.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
         return Err(anyhow!("refused: the plan rests on assumptions — they must be observed first (nl-provision provision probes them)"));
     }
     let records: BTreeMap<String, J> = records.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -459,7 +461,7 @@ mod tests {
         let mut sleep = move |n: u64| *s2.borrow_mut() += n;
         let mut secret = || "TOPSECRET".to_string();
         let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, &mut w).unwrap();
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
         assert!(rep.ok(), "{:?}", rep.steps);
         assert_eq!(*polls.borrow(), 3);
         assert_eq!(*slept.borrow(), 10, "two intervals of 5s between three polls");
@@ -481,7 +483,7 @@ mod tests {
         let mut sleep = |_: u64| {};
         let mut secret = || "x".to_string();
         let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 12), &f.records, &f.bodies, &mut w).unwrap();
+        let rep = run_plan(&the_plan(&f, 12), &f.records, &f.bodies, false, &mut w).unwrap();
         assert!(!rep.ok());
         let fail = rep.first_failure().unwrap();
         assert_eq!(fail.label, "wait/db/db");
@@ -496,7 +498,7 @@ mod tests {
         let mut sleep = |_: u64| {};
         let mut secret = || "x".to_string();
         let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, &mut w).unwrap();
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
         let fail = rep.first_failure().unwrap();
         assert_eq!(fail.label, "s1/create");
         assert!(fail.detail.contains("409"));
@@ -518,10 +520,10 @@ mod tests {
         let mut p = the_plan(&f, 900);
         p["steps"].as_array_mut().unwrap().remove(1);
         p["waves"] = json!([[0], [1]]);
-        assert!(run_plan(&p, &f.records, &f.bodies, &mut w).err().unwrap().to_string().contains("UNVERIFIABLE"));
+        assert!(run_plan(&p, &f.records, &f.bodies, false, &mut w).err().unwrap().to_string().contains("UNVERIFIABLE"));
         let mut p = the_plan(&f, 900);
         p["assume"] = json!([{ "resource": res("net", "n"), "state": "exists" }]);
-        assert!(run_plan(&p, &f.records, &f.bodies, &mut w).err().unwrap().to_string().contains("assumptions"));
+        assert!(run_plan(&p, &f.records, &f.bodies, false, &mut w).err().unwrap().to_string().contains("assumptions"));
         drop(w);
         assert!(!touched);
     }
@@ -535,7 +537,7 @@ mod tests {
         let mut sleep = |_: u64| {};
         let mut secret = || "x".to_string();
         let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, &mut w).unwrap();
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
         assert!(rep.first_failure().unwrap().detail.starts_with("output-missing"));
     }
 

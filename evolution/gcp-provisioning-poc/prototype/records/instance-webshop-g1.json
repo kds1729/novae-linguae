@@ -1,0 +1,93 @@
+{
+ "kind": "instance",
+ "schema_version": "0.1.0",
+ "plate": "plate_0b49c8e27374c73da4e67ef1f6421fe7fdf8b3ae91f4fad53e59d3698edc988f",
+ "lineage": "proto/webshop/production",
+ "generation": 1,
+ "servings": [
+  {
+   "id": "s1",
+   "placement": {
+    "project": "proto-webshop"
+   },
+   "names": [
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-api-network"
+    },
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-api-network-psa",
+     "suffix": "-psa"
+    }
+   ]
+  },
+  {
+   "id": "s2",
+   "placement": {
+    "project": "proto-webshop",
+    "regions": [
+     "europe-west1",
+     "europe-west4"
+    ]
+   },
+   "names": [
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-primary-db"
+    },
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-primary-db-replica",
+     "suffix": "-replica"
+    },
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-primary-db-cred",
+     "suffix": "-cred"
+    }
+   ]
+  },
+  {
+   "id": "s3",
+   "placement": {
+    "project": "proto-webshop",
+    "region": "europe-west1"
+   },
+   "names": [
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-assets"
+    }
+   ]
+  },
+  {
+   "id": "s4",
+   "placement": {
+    "project": "proto-webshop",
+    "region": "europe-west1"
+   },
+   "names": [
+    {
+     "path": [
+      "name"
+     ],
+     "value": "webshop-g1-api"
+    }
+   ]
+  }
+ ],
+ "hash": "inst_aedd4ddd68c4fdd883f315f340a2de23de407eeb3ea7dd2455b51d42a490ee26"
+}

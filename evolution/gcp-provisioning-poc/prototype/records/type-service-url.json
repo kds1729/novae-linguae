@@ -1,0 +1,19 @@
+{
+ "kind": "record",
+ "fields": [
+  {
+   "name": "name",
+   "type": {
+    "kind": "builtin",
+    "name": "string"
+   }
+  },
+  {
+   "name": "url",
+   "type": {
+    "kind": "builtin",
+    "name": "string"
+   }
+  }
+ ]
+}

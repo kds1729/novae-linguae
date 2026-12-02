@@ -339,7 +339,7 @@
           "type": "string",
           "enum": [
             "bool", "int", "nat", "float", "string", "bytes", "unit", "never",
-            "List", "Maybe", "Result", "Map", "Set", "Json"
+            "List", "Maybe", "Result", "Map", "Set", "Json", "secret"
           ]
         }
       }

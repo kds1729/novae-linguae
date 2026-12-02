@@ -1,0 +1,254 @@
+{
+ "kind": "recipe",
+ "schema_version": "0.1.0",
+ "components": [],
+ "operations": [
+  {
+   "id": "svc-create",
+   "target": "fn_42212d996657c93733f796c2a01c40e23e76ca0c48a92ac4923b5d0470670ef8",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "input",
+       "name": "name"
+      },
+      "region": {
+       "kind": "input",
+       "name": "region"
+      },
+      "network": {
+       "kind": "wire",
+       "name": "network",
+       "field": "self_link"
+      },
+      "minInstances": {
+       "kind": "lit",
+       "value": {
+        "kind": "nat",
+        "value": 1
+       }
+      },
+      "maxConcurrency": {
+       "kind": "lit",
+       "value": {
+        "kind": "nat",
+        "value": 80
+       }
+      },
+      "env": {
+       "kind": "json",
+       "fields": {
+        "DB_HOST": {
+         "kind": "wire",
+         "name": "database",
+         "field": "host"
+        },
+        "DB_SECRET": {
+         "kind": "wire",
+         "name": "credential",
+         "field": "name"
+        },
+        "DB_SECRET_VERSION": {
+         "kind": "wire",
+         "name": "credential",
+         "field": "version"
+        },
+        "ASSETS": {
+         "kind": "wire",
+         "name": "assets",
+         "field": "name"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "network",
+      "key": [
+       {
+        "kind": "wire",
+        "name": "network",
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "sql-instance",
+      "key": [
+       {
+        "kind": "wire",
+        "name": "database",
+        "field": "instance"
+       }
+      ]
+     },
+     "state": "ready"
+    },
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "secret-version",
+      "key": [
+       {
+        "kind": "wire",
+        "name": "credential",
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "bucket",
+      "key": [
+       {
+        "kind": "wire",
+        "name": "assets",
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "run-service",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "uri",
+     "path": [
+      "uri"
+     ]
+    }
+   ]
+  }
+ ],
+ "retire": [
+  {
+   "id": "svc-delete",
+   "target": "fn_3a435a6c5f380673290c687cf859d207e6684419b2cf966fda91d712b5532269",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "input",
+     "name": "name"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "run-service",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  }
+ ],
+ "readiness": [
+  {
+   "class": "run-service",
+   "probe": "fn_f5993cf256f8b5b8aba13612780e7bb3ffb9ab0c7886f3ef2456340e805e675b",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "READY"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  }
+ ],
+ "create_only": [],
+ "outputs": [
+  {
+   "name": "service",
+   "from": {
+    "kind": "record",
+    "fields": {
+     "name": {
+      "kind": "input",
+      "name": "name"
+     },
+     "url": {
+      "kind": "operation-output",
+      "operation": "svc-create",
+      "output": "uri"
+     }
+    }
+   }
+  }
+ ],
+ "hash": "rcp_5b3ea0a3d7deb34377cd64d5369df8f867f368b216ef72547ddcda61e2b8317d"
+}
