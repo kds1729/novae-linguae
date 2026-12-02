@@ -96,6 +96,43 @@ never collide. Steps' argument counts are checked against the record's parameter
 refinements (`pre`/`post`) are out of the plan checker's scope (they are `check-refinement`'s,
 per record).
 
+## Plans built from recipes (proposals 02–04 of `evolution/gcp-provisioning-poc`)
+
+Four additive extensions let a plan be **derived** (by a planner, from authored contracts) rather
+than written by hand. A plan using none of them is a v0.1 plan and decides exactly as before.
+
+- **Refinement overlays.** Ingested operations carry no world refinements (81 of 81 in the
+  gcp-sdk-poc measurement); the contracts live in whatever composes them (a recipe). An operation
+  step may therefore carry its own `refinements`: requires/ensures checked **in addition to** the
+  target record's. Their key parts are `lit`, `arg` (`{"kind": "arg", "index": i}`, a positional
+  argument) or `body-field` with `arg` in place of `param`. The operation's record stays what its
+  API description says; the overlay is the composer's declaration, priced by whoever attests the
+  composition.
+- **Run-time arguments.** Some argument values exist only once earlier steps have run (a
+  server-assigned link) or only inside the run (a generated credential). A step may carry the
+  variant `Later` (payload: `"<label>.<output>"`), `LaterJson` (payload: a JSON body template with
+  `{{<label>.<output>}}` and `{{secret}}` placeholders) or `Secret`. They count toward arity and
+  are otherwise opaque: a world key that would read one is an error (`key-not-literal`), never a
+  verdict. A `body-field` key grounds from a `LaterJson` template's **literal** fields, so a
+  create whose body also carries a placeholder still names its resource. Operation steps may
+  carry a `label` and `outputs` (`{name, path}` into the JSON response) for the executor; the
+  checker does not read them.
+- **Wait steps.** `{ "kind": "wait", "resource", "until": "ready" | "absent", "probe": {target,
+  args}, "ready_when"?: {path, equals}, "interval_seconds", "limit_seconds" }` is the **only**
+  observation inside a plan, declared at plan time. Symbolically, `until: ready` is
+  `requires (resource, exists)` then `ensures (resource, ready)`, and `until: absent` is just
+  `ensures (resource, absent)`. At run time the executor polls the probe every `interval_seconds`
+  until the declared field holds (or the probe answers 404, for `absent`), and fails the step as
+  `wait-timeout` after `limit_seconds`. The plan is therefore PLAN-SOUND *conditionally on its
+  waits completing in time*; a timeout is a named failure, never a silent pass. The probe must
+  resolve, match its arity, and take only literal arguments; a wait until `ready` must say which
+  field means usable (`ready_when`).
+- **Waves.** An optional `waves` groups step indices; `steps` must be the waves flattened in
+  order. Steps in one wave may run **concurrently**, so each is checked against the state at the
+  **start** of its wave. A requirement that only a same-wave step establishes is `REJECTED` (a
+  same-wave dependency), and so are two same-wave steps ensuring different states of one resource
+  (a race). Without `waves` every step is its own wave: the sequential check unchanged.
+
 ## Honest grading — what is verified, what is testimony
 
 The plan check verifies **the plan against the declarations**: given what the records declare
@@ -171,5 +208,7 @@ artifact (a monotone loosening, pending a driver).
   refinements are authored, or come from richer future description formats.
 - **Richer state** than `exists`/`absent`/`ready`, conditional contracts (a `DELETE`'s 404-vs-204 split),
   and quantified resources ("some bucket") — future vocabulary, driver-gated.
-- **Mid-plan probing** — probes verify the *initial* world (the assumptions); observing
+- **General mid-plan probing** — probes verify the *initial* world (the assumptions); observing
   intermediate states would interleave reads with the plan's own effects, a different discipline.
+  The one exception is the declared wait step above, whose effect on the symbolic state is
+  exactly its declared `ensures`.

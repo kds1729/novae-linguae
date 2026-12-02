@@ -1459,7 +1459,9 @@ fn cmd_check_plan(
             // probe targets — the records and their bodies are all the checker needs.
             let mut targets: Vec<String> = Vec::new();
             for s in plan.get("steps").and_then(|s| s.as_array()).cloned().unwrap_or_default() {
-                if let Some(t) = s.get("target").and_then(|t| t.as_str()) {
+                // An operation step's target, or a wait step's probe target (proposal 03).
+                let t = s.get("target").or_else(|| s.pointer("/probe/target")).and_then(|t| t.as_str());
+                if let Some(t) = t {
                     if !targets.iter().any(|x| x == t) {
                         targets.push(t.to_string());
                     }
