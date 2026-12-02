@@ -138,6 +138,105 @@ fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
     Ok(Ground { class, key })
 }
 
+/// The world-state vocabulary (spec/world-state.md): `exists`, `absent`, and — since the
+/// gcp-provisioning-poc's proposal 01 — `ready`, with one axiom: **`ready` implies `exists`**. A
+/// `ready` resource exists and is usable (a database RUNNABLE, a certificate ACTIVE).
+pub const STATES: [&str; 3] = ["exists", "absent", "ready"];
+
+fn known_state(s: &str, what: &str) -> Result<String> {
+    if STATES.contains(&s) {
+        Ok(s.to_string())
+    } else {
+        Err(anyhow!("{what}: unknown world state `{s}` (the vocabulary is exists | absent | ready)"))
+    }
+}
+
+/// Does a resource known to be `have` meet a requirement of `want`? Equal states do, and
+/// `ready` meets `exists` (the axiom). Nothing else: `exists` does NOT meet `ready` — existence
+/// says nothing about usability.
+pub fn satisfies(have: &str, want: &str) -> bool {
+    have == want || (have == "ready" && want == "exists")
+}
+
+/// A class's readiness declaration (proposal 01): which field of the probe's response body, at
+/// which path, carries which value when the resource is usable — a database's `state` equal to
+/// `RUNNABLE`. Declared per resource class by whoever binds the probe; never inferred.
+#[derive(Clone, Debug)]
+pub struct Readiness {
+    /// Path into the JSON response body: object keys, or array indices as decimal segments.
+    pub path: Vec<String>,
+    /// The scalar the field must equal: a JSON string compares by its text, a number or bool by
+    /// its JSON rendering.
+    pub equals: String,
+}
+
+impl Readiness {
+    /// Parse the CLI form `path.to.field=VALUE` (the class is split off by the caller).
+    pub fn parse(spec: &str) -> Result<Readiness> {
+        let (path, equals) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow!("a readiness declaration is `path.to.field=VALUE`, got `{spec}`"))?;
+        let path: Vec<String> = path.split('.').map(String::from).collect();
+        if path.iter().any(|p| p.is_empty()) {
+            return Err(anyhow!("readiness path `{}` has an empty segment", path.join(".")));
+        }
+        Ok(Readiness { path, equals: equals.to_string() })
+    }
+
+    /// Does this response body declare the resource ready? A body that is not JSON, or lacks the
+    /// field, or carries another value, is NOT ready — the read succeeded, so it is `exists`.
+    pub fn holds(&self, body: &str) -> bool {
+        let Ok(doc) = serde_json::from_str::<J>(body) else { return false };
+        let mut cur = &doc;
+        for seg in &self.path {
+            let next = match cur {
+                J::Object(m) => m.get(seg),
+                J::Array(xs) => seg.parse::<usize>().ok().and_then(|i| xs.get(i)),
+                _ => None,
+            };
+            match next {
+                Some(n) => cur = n,
+                None => return false,
+            }
+        }
+        match cur {
+            J::String(s) => *s == self.equals,
+            J::Number(_) | J::Bool(_) => cur.to_string() == self.equals,
+            _ => false,
+        }
+    }
+}
+
+/// Decide what one probe call observed. A probe returns either an int status (the v0.1 form) or
+/// the `http` builtin's `{status, body}` record. 2xx = `exists` — or `ready` when the class
+/// declares readiness and the body shows it; 404 = `absent`; anything else is not a world
+/// observation (`None`). Returns the status too, for report lines.
+pub fn observe(result: &J, readiness: Option<&Readiness>) -> Result<(i64, Option<&'static str>)> {
+    let (status, body) = match result.get("kind").and_then(|k| k.as_str()) {
+        Some("int") | Some("nat") => (result.get("value").and_then(|v| v.as_i64()), None),
+        Some("record") => {
+            let fields = result.get("fields").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+            let field = |n: &str| fields.iter().find(|f| f.get("name").and_then(|x| x.as_str()) == Some(n)).and_then(|f| f.get("value")).cloned();
+            let status = field("status").and_then(|v| v.get("value").and_then(|x| x.as_i64()));
+            let body = field("body").and_then(|v| v.get("value").and_then(|x| x.as_str()).map(String::from));
+            (status, body)
+        }
+        _ => (None, None),
+    };
+    let status = status.ok_or_else(|| {
+        anyhow!("a probe must return an int status or a {{status, body}} record, got {result}")
+    })?;
+    let observed = match status {
+        200..=299 => match (readiness, body.as_deref()) {
+            (Some(r), Some(b)) if r.holds(b) => Some("ready"),
+            _ => Some("exists"),
+        },
+        404 => Some("absent"),
+        _ => None,
+    };
+    Ok((status, observed))
+}
+
 /// The symbolic world: each ground resource's state plus WHERE that state came from (an
 /// assumption or a step's ensure) — provenance makes every verdict line auditable.
 struct World {
@@ -192,8 +291,8 @@ pub fn check_plan(
         let state = a
             .get("state")
             .and_then(|s| s.as_str())
-            .ok_or_else(|| anyhow!("assumption {i} has no state"))?
-            .to_string();
+            .ok_or_else(|| anyhow!("assumption {i} has no state"))?;
+        let state = known_state(state, &format!("assumption {i}"))?;
         lines.push(format!("assume       {} = {}", g.render(), state));
         world.set(g, state, "the plan's stated assumption".into());
     }
@@ -227,10 +326,26 @@ pub fn check_plan(
         // All requires first (against the state BEFORE this step), then all ensures.
         for r in refs.iter().filter(|r| r.get("kind").and_then(|k| k.as_str()) == Some("requires")) {
             let g = ground(r.get("resource").ok_or_else(|| anyhow!("step {n}: requires has no resource"))?, &params, &args)?;
-            let want = r.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            let want = known_state(
+                r.get("state").and_then(|s| s.as_str()).unwrap_or(""),
+                &format!("step {n}: {name} requires"),
+            )?;
+            let want = want.as_str();
             match world.get(&g) {
-                Some((have, origin)) if have == want => {
-                    lines.push(format!("step {n}       {name} requires {} = {want}  ✓ ({origin})", g.render()));
+                Some((have, origin)) if satisfies(have, want) => {
+                    let via = if have == want { String::new() } else { format!(" — it is {have}, and {have} implies {want}") };
+                    lines.push(format!("step {n}       {name} requires {} = {want}  ✓ ({origin}){via}", g.render()));
+                }
+                // Existence is established but readiness is not: not a contradiction (the
+                // resource may well become usable), not a discharge either — unverifiable, so
+                // the missing wait step is named instead of silently assumed (proposal 01).
+                Some((have, origin)) if have == "exists" && want == "ready" => {
+                    let msg = format!(
+                        "step {n}: {name} requires {} = ready, but only exists is established ({origin}) — nothing establishes readiness (insert a wait step, or state the assumption)",
+                        g.render()
+                    );
+                    lines.push(format!("step {n}       {name} requires {} = ready  ? UNKNOWN — exists ({origin}), readiness not established", g.render()));
+                    unknowns.push(msg);
                 }
                 Some((have, origin)) => {
                     let msg = format!(
@@ -252,7 +367,10 @@ pub fn check_plan(
         }
         for r in refs.iter().filter(|r| r.get("kind").and_then(|k| k.as_str()) == Some("ensures")) {
             let g = ground(r.get("resource").ok_or_else(|| anyhow!("step {n}: ensures has no resource"))?, &params, &args)?;
-            let state = r.get("state").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let state = known_state(
+                r.get("state").and_then(|s| s.as_str()).unwrap_or(""),
+                &format!("step {n}: {name} ensures"),
+            )?;
             lines.push(format!("step {n}       {name} ensures  {} = {state}", g.render()));
             world.set(g, state, format!("step {n} ({name})"));
         }
@@ -284,14 +402,19 @@ pub struct ProbeReport {
 /// (`class -> fn_…`): its parameters are the class's key parts in order, and its observed
 /// status decides the state by the absent-name convention — 2xx = exists, 404 = absent,
 /// anything else inconclusive (an auth failure or a throttle is not a world observation).
-/// `exec` performs one read-only application (body, args) -> observed status; injecting it
-/// keeps the decision logic testable without a live service.
+/// A class with a `readiness` declaration (proposal 01) is observed `ready` when the 2xx body
+/// shows the declared field value, `exists` otherwise; a `ready` assumption about a class with no
+/// declaration cannot be confirmed (existence is observable, usability is not) and stays
+/// testimony. `exec` performs one read-only application (body, args) -> the probe's result value
+/// (an int status, or a `{status, body}` record); injecting it keeps the decision logic testable
+/// without a live service.
 pub fn probe_assumptions(
     plan: &J,
     records: &HashMap<String, J>,
     bodies: &HashMap<String, J>,
     probes: &HashMap<String, String>,
-    exec: &mut dyn FnMut(&J, &[J]) -> Result<i64>,
+    readiness: &HashMap<String, Readiness>,
+    exec: &mut dyn FnMut(&J, &[J]) -> Result<J>,
 ) -> Result<ProbeReport> {
     let mut lines = Vec::new();
     let mut refuted = Vec::new();
@@ -302,10 +425,11 @@ pub fn probe_assumptions(
         let resource = a.get("resource").ok_or_else(|| anyhow!("assumption {i} has no resource"))?;
         let g = ground(resource, &[], &[])
             .map_err(|e| anyhow!("assumption {i}: {e} (assumption keys must be literals)"))?;
-        let want = a
-            .get("state")
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| anyhow!("assumption {i} has no state"))?;
+        let want = known_state(
+            a.get("state").and_then(|s| s.as_str()).ok_or_else(|| anyhow!("assumption {i} has no state"))?,
+            &format!("assumption {i}"),
+        )?;
+        let want = want.as_str();
         let Some(target) = probes.get(&g.class) else {
             lines.push(format!(
                 "probe        {} = {want}  — no probe bound for class `{}`; the assumption stays testimony",
@@ -334,14 +458,21 @@ pub fn probe_assumptions(
                 g.key.len()
             ));
         }
-        let status = exec(body, &g.key)?;
-        let observed = match status {
-            200..=299 => Some("exists"),
-            404 => Some("absent"),
-            _ => None,
-        };
+        let declared = readiness.get(&g.class);
+        let result = exec(body, &g.key)?;
+        let (status, observed) = observe(&result, declared)?;
         match observed {
-            Some(o) if o == want => {
+            // Readiness is unobservable without a declaration: the read can show the resource
+            // exists, never that it is usable — the `ready` assumption stays testimony.
+            Some("exists") if want == "ready" && declared.is_none() => {
+                lines.push(format!(
+                    "probe        {} = ready  ? EXISTS ONLY ({name} answered {status}) — class `{}` declares no readiness, so usability is not observable; the assumption stays testimony",
+                    g.render(),
+                    g.class
+                ));
+                unconfirmed.push(format!("{} = ready (no readiness declared for `{}`)", g.render(), g.class));
+            }
+            Some(o) if satisfies(o, want) => {
                 lines.push(format!(
                     "probe        {} = {want}  ✓ OBSERVED ({name} answered {status}) — the assumption is confirmed",
                     g.render()
@@ -582,6 +713,10 @@ mod tests {
         assert!(check_plan(&p, &r, &b).is_err());
     }
 
+    fn st(n: i64) -> J {
+        json!({ "kind": "int", "value": n })
+    }
+
     fn probes_for(class: &str, target: &str) -> HashMap<String, String> {
         let mut m = HashMap::new();
         m.insert(class.to_string(), target.to_string());
@@ -593,9 +728,9 @@ mod tests {
         let (mut r, mut b) = (HashMap::new(), HashMap::new());
         let (_put, get, _del) = trio(&mut r, &mut b);
         let p = plan(vec![json!({ "resource": item(lit("w")), "state": "exists" })], vec![]);
-        let rep = probe_assumptions(&p, &r, &b, &probes_for("item", &get), &mut |_, args| {
+        let rep = probe_assumptions(&p, &r, &b, &probes_for("item", &get), &HashMap::new(), &mut |_, args| {
             assert_eq!(args.len(), 1, "probe args are the resource key, in order");
-            Ok(200)
+            Ok(st(200))
         })
         .unwrap();
         assert!(rep.refuted.is_empty() && rep.unconfirmed.is_empty(), "{:?}", rep.lines);
@@ -610,7 +745,7 @@ mod tests {
         let (_put, get, _del) = trio(&mut r, &mut b);
         let p = plan(vec![json!({ "resource": item(lit("w")), "state": "exists" })], vec![]);
         let rep =
-            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &mut |_, _| Ok(404)).unwrap();
+            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &HashMap::new(), &mut |_, _| Ok(st(404))).unwrap();
         assert_eq!(rep.refuted.len(), 1, "{:?}", rep.lines);
         assert!(rep.refuted[0].contains("assumed exists") && rep.refuted[0].contains("absent"));
     }
@@ -629,7 +764,7 @@ mod tests {
             vec![],
         );
         let rep =
-            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &mut |_, _| Ok(403)).unwrap();
+            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &HashMap::new(), &mut |_, _| Ok(st(403))).unwrap();
         assert!(rep.refuted.is_empty());
         assert_eq!(rep.unconfirmed.len(), 2, "{:?}", rep.lines);
         assert!(rep.lines[0].contains("INCONCLUSIVE"));
@@ -647,7 +782,149 @@ mod tests {
                          "state": "exists" })],
             vec![],
         );
-        assert!(probe_assumptions(&p, &r, &b, &probes_for("pair", &get), &mut |_, _| Ok(200))
+        assert!(probe_assumptions(&p, &r, &b, &probes_for("pair", &get), &HashMap::new(), &mut |_, _| Ok(st(200)))
             .is_err());
+    }
+
+    // ---- proposal 01 (gcp-provisioning-poc): `ready`, with `ready` implies `exists` ----------
+
+    /// The worked example's shape: create ensures exists; a wait observes ready; a consumer
+    /// requires ready; a reader requires only exists.
+    fn ready_quartet(r: &mut HashMap<String, J>, b: &mut HashMap<String, J>) -> (String, String, String, String) {
+        let create = rec("sql_create", vec![ensures(item(var_x()), "exists")], r, b);
+        let await_ready = rec("await_ready", vec![requires(item(var_x()), "exists"), ensures(item(var_x()), "ready")], r, b);
+        let user = rec("user_insert", vec![requires(item(var_x()), "ready")], r, b);
+        let read = rec("sql_get", vec![requires(item(var_x()), "exists")], r, b);
+        (create, await_ready, user, read)
+    }
+
+    #[test]
+    fn ready_meets_exists_and_the_waited_plan_is_sound() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (create, await_ready, user, read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![], vec![(&create, "db"), (&await_ready, "db"), (&user, "db"), (&read, "db")]);
+        let rep = check_plan(&p, &r, &b).unwrap();
+        assert!(matches!(rep.outcome, PlanOutcome::Sound), "{:?}", rep.lines);
+        assert!(rep.lines.iter().any(|l| l.contains("ready implies exists")), "{:?}", rep.lines);
+    }
+
+    #[test]
+    fn exists_does_not_meet_ready_so_the_unwaited_plan_is_unverifiable() {
+        // The proposal's driver verdict: without the wait the plan is UNVERIFIABLE — not sound
+        // (the database may not be usable yet), not rejected (it may become usable).
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (create, _await, user, _read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![], vec![(&create, "db"), (&user, "db")]);
+        match check_plan(&p, &r, &b).unwrap().outcome {
+            PlanOutcome::Unverifiable(m) => assert!(m[0].contains("readiness"), "{m:?}"),
+            _ => panic!("exists must not discharge ready"),
+        }
+    }
+
+    #[test]
+    fn ready_and_absent_contradict_each_other() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_c, _a, user, _read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "absent" })], vec![(&user, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Rejected(_)));
+        let gone = rec("needs_gone", vec![requires(item(var_x()), "absent")], &mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![(&gone, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Rejected(_)));
+    }
+
+    #[test]
+    fn a_ready_assumption_discharges_both_ready_and_exists() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_c, _a, user, read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![(&user, "db"), (&read, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Sound));
+    }
+
+    #[test]
+    fn a_later_exists_overwrites_ready() {
+        // The world moves: a step that only ensures exists (an update that may restart the
+        // resource) leaves readiness unestablished again.
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (create, _a, user, _read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![(&create, "db"), (&user, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Unverifiable(_)));
+    }
+
+    #[test]
+    fn an_unknown_state_is_an_error_not_a_verdict() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let odd = rec("odd", vec![requires(item(var_x()), "warm")], &mut r, &mut b);
+        assert!(check_plan(&plan(vec![], vec![(&odd, "w")]), &r, &b).is_err());
+        let (put, _, _) = trio(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("w")), "state": "warm" })], vec![(&put, "w")]);
+        assert!(check_plan(&p, &r, &b).is_err());
+    }
+
+    fn http_result(status: i64, body: &str) -> J {
+        json!({ "kind": "record", "fields": [
+            { "name": "body", "value": s(body) },
+            { "name": "status", "value": { "kind": "int", "value": status } } ] })
+    }
+
+    fn runnable() -> HashMap<String, Readiness> {
+        let mut m = HashMap::new();
+        m.insert("item".to_string(), Readiness::parse("state=RUNNABLE").unwrap());
+        m
+    }
+
+    #[test]
+    fn readiness_holds_reads_the_declared_field() {
+        let r = Readiness::parse("status.conditions.0.ok=true").unwrap();
+        assert!(r.holds(r#"{"status":{"conditions":[{"ok":true}]}}"#));
+        assert!(!r.holds(r#"{"status":{"conditions":[{"ok":false}]}}"#));
+        assert!(!r.holds(r#"{"status":{}}"#));
+        assert!(!r.holds("not json"));
+        let n = Readiness::parse("replicas=3").unwrap();
+        assert!(n.holds(r#"{"replicas":3}"#));
+        assert!(Readiness::parse("noequals").is_err());
+        assert!(Readiness::parse("a..b=x").is_err());
+    }
+
+    #[test]
+    fn probe_observes_ready_from_the_declared_field() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_p, get, _d) = trio(&mut r, &mut b);
+        let ready = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![]);
+        let exists = plan(vec![json!({ "resource": item(lit("db")), "state": "exists" })], vec![]);
+        let probes = probes_for("item", &get);
+        // RUNNABLE: a ready assumption is confirmed, and so is an exists one (ready implies exists).
+        for p in [&ready, &exists] {
+            let rep = probe_assumptions(p, &r, &b, &probes, &runnable(), &mut |_, _| Ok(http_result(200, r#"{"state":"RUNNABLE"}"#))).unwrap();
+            assert!(rep.refuted.is_empty() && rep.unconfirmed.is_empty(), "{:?}", rep.lines);
+        }
+        // PENDING_CREATE: exists is confirmed; ready is REFUTED — the plan assumed a usable
+        // resource that is not usable now.
+        let pending = |_: &J, _: &[J]| Ok(http_result(200, r#"{"state":"PENDING_CREATE"}"#));
+        let rep = probe_assumptions(&exists, &r, &b, &probes, &runnable(), &mut { pending }).unwrap();
+        assert!(rep.refuted.is_empty() && rep.unconfirmed.is_empty(), "{:?}", rep.lines);
+        let rep = probe_assumptions(&ready, &r, &b, &probes, &runnable(), &mut { pending }).unwrap();
+        assert_eq!(rep.refuted.len(), 1, "{:?}", rep.lines);
+        // 404: a ready assumption is refuted outright.
+        let rep = probe_assumptions(&ready, &r, &b, &probes, &runnable(), &mut |_, _| Ok(http_result(404, ""))).unwrap();
+        assert_eq!(rep.refuted.len(), 1, "{:?}", rep.lines);
+    }
+
+    #[test]
+    fn a_ready_assumption_without_a_declaration_stays_testimony() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_p, get, _d) = trio(&mut r, &mut b);
+        let ready = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![]);
+        let rep = probe_assumptions(&ready, &r, &b, &probes_for("item", &get), &HashMap::new(),
+            &mut |_, _| Ok(http_result(200, r#"{"state":"RUNNABLE"}"#))).unwrap();
+        assert!(rep.refuted.is_empty(), "{:?}", rep.lines);
+        assert_eq!(rep.unconfirmed.len(), 1, "{:?}", rep.lines);
+        assert!(rep.lines[0].contains("declares no readiness"), "{:?}", rep.lines);
+    }
+
+    #[test]
+    fn a_probe_result_that_is_neither_status_nor_record_is_an_error() {
+        assert!(observe(&s("200"), None).is_err());
+        assert_eq!(observe(&st(204), None).unwrap(), (204, Some("exists")));
+        assert_eq!(observe(&st(503), None).unwrap(), (503, None));
     }
 }

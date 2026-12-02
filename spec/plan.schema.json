@@ -39,7 +39,7 @@
               }
             }
           },
-          "state": { "enum": ["exists", "absent"] }
+          "state": { "enum": ["exists", "absent", "ready"], "description": "`ready` implies `exists` (spec/world-state.md): a `ready` assumption discharges requirements of either." }
         }
       }
     },

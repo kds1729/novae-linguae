@@ -1,6 +1,12 @@
 # Proposal 01 — a third built-in world state: `ready`
 
-- **Status:** proposed (design phase, 2026-11-12). Built at the start of phase 3 on the author's go.
+- **Status:** absorbed (2026-12-02). Proposed 2026-11-12; accepted on the author's go for phase 3
+  (2026-12-02) and built the same day: `spec/world-state.md`, both schema enums, `check-plan`'s
+  satisfaction rule and probes (`plan.rs`, 10 new tests), and `check-plan --ready-when`.
+- **As built.** One addition the proposal left open: a readiness declaration reaches `check-plan` as
+  `--ready-when <class>=<path>=<VALUE>`, and the class's probe returns the `http` builtin's `{status, body}`
+  record (bare int-status probes keep working). This module's recipes carry the same declaration under
+  `readiness`; the provisioning command will hand it to the checker from there.
 - **Module:** [`gcp-provisioning-poc`](../../README.md)
 - **Addresses:** deferred item 10, gap 1 (decision 34); `spec/world-state.md` "Deliberately out of v0.1:
   richer state".

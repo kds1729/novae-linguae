@@ -193,7 +193,8 @@
         "resource": { "$ref": "#/$defs/world_resource" },
         "state": {
           "type": "string",
-          "enum": ["exists", "absent"]
+          "enum": ["exists", "absent", "ready"],
+          "description": "`exists`, `absent`, or `ready` — the resource exists AND is usable (a database RUNNABLE). One axiom: `ready` implies `exists`, so an ensured `ready` discharges a required `exists`, never the converse (spec/world-state.md)."
         }
       }
     },
