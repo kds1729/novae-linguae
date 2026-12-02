@@ -555,9 +555,9 @@ pub fn build_record_map(dir: &Path) -> Result<std::collections::HashMap<String, 
 // ---- canonical builtin type artifacts (the v0.2 builtin→ref fold) ----
 
 /// The closed v0.1 builtin type vocabulary (spec/type-expression.schema.json).
-pub const BUILTIN_TYPE_NAMES: [&str; 14] = [
+pub const BUILTIN_TYPE_NAMES: [&str; 15] = [
     "bool", "int", "nat", "float", "string", "bytes", "unit", "never", "List", "Maybe", "Result",
-    "Map", "Set", "Json",
+    "Map", "Set", "Json", "secret",
 ];
 
 /// The canonical commons type artifact for a builtin is **the builtin node itself** — hashing

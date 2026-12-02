@@ -1,6 +1,16 @@
 # Proposal 05 — a `secret` scalar type that nothing serializes
 
-- **Status:** proposed (design phase, 2026-11-12). Built at the start of phase 3 on the author's go.
+- **Status:** absorbed (2026-12-02). Proposed 2026-11-12; accepted on the author's go for phase 3 and built
+  the same day: `type-expression.schema.json`, the type checker, the evaluator, the surface parser, the
+  canonical artifact `spec/examples/type-builtin-secret.json`, and `spec/expressiveness.md`.
+- **As built.** Two refinements of the proposal. (1) A `secret` at run time IS its reference
+  `{{secret:gen-N}}`; the value lives only in the effect boundary's secret table, so no new runtime value
+  form was needed and a trace can only ever record the reference. (2) The one sanctioned use beyond passing
+  and binding is `secret_ref : secret -> string`, which yields that reference for a request template; the
+  `http` builtins resolve it inside the live call. The checker also forbids a secret as a variant payload
+  (the `Sum` erasure would hide it) and as an argument of `print`/`panic`/`eq`/`neq`, applied or passed as
+  a value. nl-provision's kitchen uses the same reference mechanism for recipe `secret` bindings, one
+  secret per serving.
 - **Module:** [`gcp-provisioning-poc`](../../README.md)
 - **Addresses:** deferred item 10, gap 5 (decisions 31, 34); charter R18.
 - **Changes:** `type-expression.schema.json` builtin enum gains `secret` (with its canonical type artifact,

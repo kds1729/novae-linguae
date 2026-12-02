@@ -27,7 +27,7 @@ use super::lexer::{describe, tokenize, SurfaceError, TokKind, Token};
 fn is_atomic_builtin(s: &str) -> bool {
     matches!(
         s,
-        "bool" | "int" | "nat" | "float" | "string" | "bytes" | "unit" | "never"
+        "bool" | "int" | "nat" | "float" | "string" | "bytes" | "unit" | "never" | "secret"
     )
 }
 

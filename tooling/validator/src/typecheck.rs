@@ -42,11 +42,16 @@ struct Infer {
     /// Variables constrained to be *numeric* — they may unify only with `int`/`float` (or another
     /// variable, which then also becomes numeric). Backs the arithmetic operators (int OR float).
     numeric: HashSet<u32>,
+    /// Positions a `secret` may never reach (proposal 05 of evolution/gcp-provisioning-poc): the
+    /// payload of a variant (which the opaque `Sum` would otherwise erase) and the parameters of
+    /// the builtins that would reveal or compare it (`print`, `panic`, `eq`, `neq`). Checked once
+    /// inference is done, against the fully resolved types.
+    no_secret: Vec<(Ty, String)>,
 }
 
 impl Infer {
     fn new() -> Self {
-        Infer { subst: HashMap::new(), next: 0, numeric: HashSet::new() }
+        Infer { subst: HashMap::new(), next: 0, numeric: HashSet::new(), no_secret: Vec::new() }
     }
 
     fn fresh(&mut self) -> Ty {
@@ -316,6 +321,10 @@ fn builtin_scheme(name: &str, inf: &mut Infer) -> Option<Ty> {
             Ty::Fun(vec![a], Box::new(con("unit")))
         }
         "rand" => Ty::Fun(vec![con("int")], Box::new(con("int"))),
+        // Proposal 05: a credential generated inside the run (effect `random`), and the one way to
+        // use it — its reference, which the effect boundary resolves inside the live call.
+        "gen_secret" => Ty::Fun(vec![con("int")], Box::new(con("secret"))),
+        "secret_ref" => Ty::Fun(vec![con("secret")], Box::new(con("string"))),
         "now" => {
             let a = inf.fresh();
             Ty::Fun(vec![a], Box::new(con("int")))
@@ -499,6 +508,15 @@ fn infer(expr: &J, env: &Env, inf: &mut Infer) -> Result<Ty> {
             if let Some(t) = env.get(name) {
                 Ok(t.clone())
             } else if let Some(t) = builtin_scheme(name, inf) {
+                // Wherever these builtins are used — applied or passed as a value — their
+                // parameters may not be a `secret`.
+                if matches!(name, "print" | "panic" | "eq" | "neq") {
+                    if let Ty::Fun(ps, _) = &t {
+                        for p in ps {
+                            inf.no_secret.push((p.clone(), format!("an argument of `{name}`")));
+                        }
+                    }
+                }
                 Ok(t)
             } else {
                 bail!("unbound variable in body: {name}")
@@ -555,7 +573,8 @@ fn infer(expr: &J, env: &Env, inf: &mut Infer) -> Result<Ty> {
             // typed and how the `case` arms / `variant` patterns treat them. The payload expression is still
             // inferred so type errors inside it are caught, but it does not constrain the result.
             if let Some(p) = expr.get("payload") {
-                infer(p, env, inf)?;
+                let pt = infer(p, env, inf)?;
+                inf.no_secret.push((pt, "a variant payload".into()));
             }
             Ok(con("Sum"))
         }
@@ -651,10 +670,64 @@ pub fn typecheck(declared: &J, body: &J) -> Result<String> {
     // single monotype, not re-generalized — which is exactly what these records need.
     let mut env = Env::new();
     env.insert("self".to_string(), dt.clone());
+    secret_positions(&declared).map_err(|e| anyhow!("ILL-TYPED: {e}"))?;
     match check(body, &dt, &env, &mut inf) {
-        Ok(()) => Ok(format!("WELL-TYPED  {}", show(&inf.zonk(&dt)))),
+        Ok(()) => {
+            for (t, what) in &inf.no_secret {
+                if contains_secret(&inf.zonk(t)) {
+                    return Err(anyhow!("ILL-TYPED: a `secret` may not be {what} — a secret is only passed to a `secret` parameter, bound by `let`, or referenced with `secret_ref`"));
+                }
+            }
+            Ok(format!("WELL-TYPED  {}", show(&inf.zonk(&dt))))
+        }
         Err(e) => Err(anyhow!("ILL-TYPED: body does not match declared {} — {e}", show(&inf.zonk(&dt)))),
     }
+}
+
+fn contains_secret(t: &Ty) -> bool {
+    match t {
+        Ty::Con(n, args) => n == "secret" || args.iter().any(contains_secret),
+        Ty::Fun(ps, r) => ps.iter().any(contains_secret) || contains_secret(r),
+        Ty::Tup(xs) => xs.iter().any(contains_secret),
+        Ty::Rec(m) => m.values().any(contains_secret),
+        Ty::Var(_) => false,
+    }
+}
+
+/// Is `builtin secret` anywhere in this type AST? Read on the AST, not the inference type,
+/// because `Maybe secret` folds to the opaque `Sum` there and would hide it.
+fn ast_mentions_secret(t: &J) -> bool {
+    match t {
+        J::Object(m) => {
+            (m.get("kind").and_then(|k| k.as_str()) == Some("builtin") && m.get("name").and_then(|n| n.as_str()) == Some("secret"))
+                || m.values().any(ast_mentions_secret)
+        }
+        J::Array(xs) => xs.iter().any(ast_mentions_secret),
+        _ => false,
+    }
+}
+
+/// The declared signature's rule for `secret` (proposal 05): a parameter may BE a secret; nothing
+/// may return one or carry one inside a structure — a function returning a secret would hand the
+/// value to whoever called it, and a secret inside a list or record is one projection from out.
+fn secret_positions(declared: &J) -> Result<()> {
+    let body = if declared.get("kind").and_then(|k| k.as_str()) == Some("forall") { &declared["body"] } else { declared };
+    if body.get("kind").and_then(|k| k.as_str()) != Some("fn") {
+        if ast_mentions_secret(body) {
+            bail!("a value of a type containing `secret` cannot be declared — a secret exists only inside a run");
+        }
+        return Ok(());
+    }
+    if ast_mentions_secret(&body["result"]) {
+        bail!("a function may not return a `secret` (or a structure containing one)");
+    }
+    for p in body["params"].as_array().cloned().unwrap_or_default() {
+        let bare = p.get("kind").and_then(|k| k.as_str()) == Some("builtin") && p.get("name").and_then(|n| n.as_str()) == Some("secret");
+        if !bare && ast_mentions_secret(&p) {
+            bail!("a parameter may be a `secret` but not carry one inside a structure or function type");
+        }
+    }
+    Ok(())
 }
 
 /// Check an expression against an EXPECTED type (bidirectional checking mode). For a lambda checked
@@ -1086,5 +1159,79 @@ mod tests {
                       "args": [{ "kind": "var", "name": "f" }, { "kind": "var", "name": "xs" }] } });
         let ty = load("type-map.json");
         assert!(typecheck(&ty, &body).is_ok(), "map body should match its polymorphic type");
+    }
+
+    // ---- proposal 05 (gcp-provisioning-poc): `secret` ------------------------------------------
+
+    fn b(n: &str) -> J {
+        json!({ "kind": "builtin", "name": n })
+    }
+    fn var(n: &str) -> J {
+        json!({ "kind": "var", "name": n })
+    }
+    fn call(f: &str, args: Vec<J>) -> J {
+        json!({ "kind": "app", "fn": var(f), "args": args })
+    }
+    fn lam(ps: &[&str], body: J) -> J {
+        json!({ "kind": "lambda", "params": ps.iter().map(|p| json!({ "name": p })).collect::<Vec<_>>(), "body": body })
+    }
+    fn arrow(ps: Vec<J>, r: J) -> J {
+        json!({ "kind": "fn", "params": ps, "result": r })
+    }
+    fn int(n: i64) -> J {
+        json!({ "kind": "lit", "value": { "kind": "int", "value": n } })
+    }
+
+    #[test]
+    fn a_secret_is_passed_bound_and_referenced() {
+        // \s -> secret_ref(s)
+        assert!(typecheck(&arrow(vec![b("secret")], b("string")), &lam(&["s"], call("secret_ref", vec![var("s")]))).is_ok());
+        // \n -> let s = gen_secret(n) in secret_ref(s)
+        let body = lam(&["n"], json!({ "kind": "let", "name": "s", "value": call("gen_secret", vec![var("n")]),
+                                       "body": call("secret_ref", vec![var("s")]) }));
+        assert!(typecheck(&arrow(vec![b("int")], b("string")), &body).is_ok());
+        // An operation taking a credential parameter: \(user, password) -> str_concat(user, secret_ref(password))
+        let body = lam(&["u", "p"], call("str_concat", vec![var("u"), call("secret_ref", vec![var("p")])]));
+        assert!(typecheck(&arrow(vec![b("string"), b("secret")], b("string")), &body).is_ok());
+    }
+
+    #[test]
+    fn a_secret_is_not_a_string() {
+        let body = lam(&["s"], call("str_concat", vec![var("s"), json!({ "kind": "lit", "value": { "kind": "string", "value": "x" } })]));
+        assert!(typecheck(&arrow(vec![b("secret")], b("string")), &body).is_err());
+        assert!(typecheck(&arrow(vec![b("secret")], b("int")), &lam(&["s"], call("str_length", vec![var("s")]))).is_err());
+    }
+
+    #[test]
+    fn nothing_returns_a_secret() {
+        let gen = lam(&["n"], call("gen_secret", vec![var("n")]));
+        assert!(typecheck(&arrow(vec![b("int")], b("secret")), &gen).unwrap_err().to_string().contains("may not return"));
+        let list_secret = json!({ "kind": "apply", "ctor": b("List"), "args": [b("secret")] });
+        assert!(typecheck(&arrow(vec![b("int")], list_secret.clone()), &lam(&["n"], call("nil", vec![]))).is_err());
+        let maybe_secret = json!({ "kind": "apply", "ctor": b("Maybe"), "args": [b("secret")] });
+        assert!(typecheck(&arrow(vec![b("int")], maybe_secret), &lam(&["n"], json!({ "kind": "variant", "tag": "None" }))).is_err(),
+            "Maybe folds to Sum, but the declaration is read on the AST");
+        assert!(typecheck(&arrow(vec![list_secret], b("int")), &lam(&["xs"], call("length", vec![var("xs")]))).is_err(),
+            "a parameter may be a secret, not carry one");
+    }
+
+    #[test]
+    fn a_secret_is_never_printed_compared_or_hidden_in_a_variant() {
+        let mk = |inner: J| lam(&["n"], json!({ "kind": "let", "name": "s", "value": call("gen_secret", vec![var("n")]), "body": inner }));
+        let unit = b("unit");
+        let e = typecheck(&arrow(vec![b("int")], unit.clone()), &mk(call("print", vec![var("s")]))).unwrap_err().to_string();
+        assert!(e.contains("argument of `print`"), "{e}");
+        assert!(typecheck(&arrow(vec![b("int")], b("bool")), &mk(call("eq", vec![var("s"), var("s")]))).is_err());
+        assert!(typecheck(&arrow(vec![b("int")], b("bool")), &mk(call("neq", vec![var("s"), var("s")]))).is_err());
+        assert!(typecheck(&arrow(vec![b("int")], b("int")), &mk(call("panic", vec![var("s")]))).is_err());
+        // Passed as a value, not applied: apply(print, s).
+        assert!(typecheck(&arrow(vec![b("int")], unit.clone()), &mk(call("apply", vec![var("print"), var("s")]))).is_err());
+        // Hidden in a variant, whose type erases to Sum.
+        let json_ty = b("Json");
+        let e = typecheck(&arrow(vec![b("int")], json_ty), &mk(json!({ "kind": "variant", "tag": "JStr", "payload": var("s") }))).unwrap_err().to_string();
+        assert!(e.contains("variant payload"), "{e}");
+        // The ordinary uses of those builtins are untouched.
+        assert!(typecheck(&arrow(vec![b("int")], b("bool")), &lam(&["n"], call("eq", vec![var("n"), int(1)]))).is_ok());
+        assert!(typecheck(&arrow(vec![b("int")], unit), &lam(&["n"], call("print", vec![var("n")]))).is_ok());
     }
 }

@@ -1232,6 +1232,33 @@ master password in its payload), and a 60 s evaluator HTTP timeout (control plan
 - **Commons**: publish the golden-workflow records and their certifications to Arca; they are
   the first *practical* inhabitants of the commons.
 
+## The `secret` type (pulled by `evolution/gcp-provisioning-poc`, proposal 05, 2026-12-02)
+
+**The driver.** Where a cloud resource accepts a credential only as a supplied value (a database
+user's password), the value must pass through a provisioning run exactly once: generated, written
+to the cloud's secret service, set on the resource. Without a type, "it was never written
+anywhere" is an audit claim about the executor's code. With one, it follows from the type checker.
+
+- **The type.** `secret` is an atomic builtin type (`{"kind": "builtin", "name": "secret"}`,
+  canonical artifact `type_4e137fbc…`). There is deliberately **no value-expression kind** for it,
+  so no example, receipt, plan or claim can carry one.
+- **Introduction.** `gen_secret : int → secret` (effect `random`; length 16 to 256). The value is
+  drawn from the OS's randomness and stored **only** in the effect boundary's secret table, under
+  a fresh name `gen-N`. What the program holds, and what a trace records as the result, is the
+  reference `{{secret:gen-N}}`.
+- **Use.** `secret_ref : secret → string` yields that reference: the one way to put a secret into
+  a request. The `http` builtins resolve `{{secret:NAME}}` in headers and bodies only inside the
+  live call (the operator-secret mechanism, now also fed by `gen_secret`). Otherwise a secret may
+  be passed to a `secret` parameter and bound by `let`, and nothing else: it is not a `string`
+  (so `str_concat`, `str_length` and friends reject it by type).
+- **Restrictions the checker adds** (`typecheck.rs`). A signature may not return a secret or
+  carry one inside a structure or function type, though a parameter may *be* one. These rules
+  are read on the type AST, because `Maybe secret` would otherwise fold to the opaque `Sum`.
+  Inside a body, a secret may not be a variant payload (which would hide it in a `Sum`), nor an
+  argument of `print`, `panic`, `eq` or `neq`, whether those are applied directly or passed as
+  values (`apply(print, s)`).
+- **Surface syntax.** `secret` is a reserved atomic type name.
+
 ## Sequencing and non-goals
 
 Order: **1 → 2 → 3**, with phase 4 items interleaved opportunistically (corpus families can

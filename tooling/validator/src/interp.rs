@@ -940,6 +940,20 @@ pub(crate) fn value_to_plain_json(v: &J) -> Option<J> {
     val_to_json(&decode_value(v).ok()?).ok()
 }
 
+/// A generated secret: `n` alphanumerics from the OS's randomness (rejection-sampled, unbiased).
+fn gen_secret_value(n: usize) -> String {
+    use rand_core::{OsRng, RngCore};
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(n);
+    while out.len() < n {
+        let b = (OsRng.next_u32() & 0xff) as usize;
+        if b < 248 {
+            out.push(ALPHABET[b % 62] as char);
+        }
+    }
+    out
+}
+
 /// The longest one `sleep` call may pause a live evaluation (milliseconds).
 const SLEEP_MAX_MS: i128 = 60_000;
 
@@ -950,7 +964,7 @@ fn builtin_arity(name: &str) -> Option<usize> {
         | "reverse" | "fst" | "snd" | "str_length" | "str_lower" | "url_encode" | "to_string"
         | "to_float" | "parse_int"
         | "map_size" | "map_keys" | "parse_json" | "render_json" | "print" | "rand"
-        | "now" | "sleep" | "panic" | "read_file" | "http_get" => 1,
+        | "now" | "sleep" | "panic" | "read_file" | "http_get" | "gen_secret" | "secret_ref" => 1,
         "add" | "sub" | "mul" | "div" | "mod" | "eq" | "neq" | "lt" | "le" | "gt" | "ge" | "and"
         | "or" | "xor" | "cons" | "append" | "concat" | "map" | "filter" | "min" | "max"
         | "str_concat" | "str_contains" | "str_lt" | "str_split" | "str_join"
@@ -967,6 +981,7 @@ pub fn builtin_effect(name: &str) -> Option<&'static str> {
     match name {
         "print" => Some("io.console"),
         "rand" => Some("random"),
+        "gen_secret" => Some("random"),
         "now" => Some("time"),
         "sleep" => Some("time"),
         "panic" => Some("panic"),
@@ -1511,6 +1526,31 @@ fn run_builtin(name: &str, a: Vec<Val>) -> Result<Val> {
             let n = as_int(&a[0])?;
             effect_op("random", json!({ "bound": n.to_string() }), || Ok(Val::Int(effect_rand(n)?)))?
         }
+        // `gen_secret : int -> secret` (gcp-provisioning-poc proposal 05). The value is generated
+        // here and goes ONLY into the effect boundary's secret table, under a fresh name; what the
+        // program holds — and what a trace records as the result — is the reference
+        // `{{secret:gen-N}}`, which the `http` builtins substitute inside the live call. The type
+        // checker keeps a `secret` from being returned, compared, printed or hidden in a variant.
+        "gen_secret" => {
+            let n = as_int(&a[0])?;
+            if !(16..=256).contains(&n) {
+                bail!("gen_secret: length {n} is outside 16..=256");
+            }
+            effect_op("random", json!({ "secret_length": n.to_string() }), || {
+                let value = gen_secret_value(n as usize);
+                let name = EFFECTS.with(|e| {
+                    let mut e = e.borrow_mut();
+                    let k = e.secrets.keys().filter(|k| k.starts_with("gen-")).count() + 1;
+                    let name = format!("gen-{k}");
+                    e.secrets.insert(name.clone(), value);
+                    name
+                });
+                Ok(Val::Str(format!("{{{{secret:{name}}}}}")))
+            })?
+        }
+        // `secret_ref : secret -> string`: the reference a request template carries. At run time a
+        // secret IS its reference, so this is the identity; the type is what changes.
+        "secret_ref" => a[0].clone(),
         "now" => {
             // time: the wall clock as Unix epoch MILLISECONDS — the reading a time-budgeted poll
             // needs (Cloud Control's `RetryAfter` is an absolute instant; the wait is the
@@ -3268,5 +3308,27 @@ mod tests {
         // A scrutinee no arm matches is undecidable, never silently true.
         env.insert("result".into(), Val::Int(7));
         assert!(eval_predicate_env(&pred, &env, &None).is_none());
+    }
+
+    #[test]
+    fn gen_secret_keeps_the_value_in_the_effect_boundary_only() {
+        // \n -> secret_ref(gen_secret(n)): what the program holds (and returns, and a trace would
+        // record) is the reference; the value is in the boundary's secret table, nowhere else.
+        let body = json!({ "kind": "lambda", "params": [{ "name": "n" }], "body": {
+            "kind": "app", "fn": { "kind": "var", "name": "secret_ref" }, "args": [{
+                "kind": "app", "fn": { "kind": "var", "name": "gen_secret" }, "args": [{ "kind": "var", "name": "n" }] }] } });
+        set_effect_grants(["random".to_string()]);
+        let r = eval_body(&body, &[json!({ "kind": "int", "value": 32 })]).unwrap();
+        let value = EFFECTS.with(|e| e.borrow().secrets.get("gen-1").cloned());
+        clear_effects();
+        assert_eq!(r, json!({ "kind": "string", "value": "{{secret:gen-1}}" }));
+        let value = value.expect("registered in the boundary");
+        assert_eq!(value.len(), 32);
+        assert!(!r.to_string().contains(&value));
+        // Ungranted, it does not run; out of range, it refuses.
+        assert!(eval_body(&body, &[json!({ "kind": "int", "value": 32 })]).is_err());
+        set_effect_grants(["random".to_string()]);
+        assert!(eval_body(&body, &[json!({ "kind": "int", "value": 4 })]).is_err());
+        clear_effects();
     }
 }
