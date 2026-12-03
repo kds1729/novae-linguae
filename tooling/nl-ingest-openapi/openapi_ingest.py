@@ -322,13 +322,24 @@ def str_concat_chain(tokens):
 
 def url_builder(base_var, path_template):
     """`str_concat base <path>` where <path> is the template with `{param}` refs replaced by their
-    variables and literal runs kept as string literals."""
+    values and literal runs kept as string literals.
+
+    A path parameter's value is caller data, so it is percent-encoded at RUN time by the
+    `url_encode` builtin, exactly like a query value: spliced raw, a value containing `/`, `?`,
+    `#` or `%` would address a different resource (a GCS object named `a/b` must be `/o/a%2Fb`).
+    The one exception is RFC 6570 reserved expansion, `{+name}`, whose meaning is that the value
+    may carry reserved characters such as `/` — it stays raw."""
     tokens = []
     for part in re.split(r"(\{[^}]+\})", path_template):
         if not part:
             continue
         m = re.fullmatch(r"\{([^}]+)\}", part)
-        tokens.append(b_var(_param_name(m.group(1))) if m else s_lit(part))
+        if not m:
+            tokens.append(s_lit(part))
+        elif m.group(1).startswith("+"):
+            tokens.append(b_var(_param_name(m.group(1))))
+        else:
+            tokens.append(curried_app(b_var("url_encode"), b_var(_param_name(m.group(1)))))
     if not tokens:  # a path that is only "/"— unusual, but keep it total
         return base_var
     return curried_app(b_var("str_concat"), base_var, str_concat_chain(tokens))
@@ -739,6 +750,28 @@ def _observed_call_args(base_url, by_kind, int_params, observe):
     return args, None
 
 
+def _absent_delete_bindings(by_kind, observe):
+    """--observe-arg bindings on an absent-name DELETE (--observe-absent-delete). Only the PARENT
+    path parameters may be bound — the scope the absent name lives in (a project, a location) —
+    so the observation records what the service answers for an absent resource in a real scope,
+    not for an absent scope (GCP answers 403 for a project that does not exist, before it ever
+    looks for the resource). The LAST path parameter is the resource's own name and stays the
+    absent name: binding it would aim a DELETE at a named resource. Required query and header
+    parameters may be bound too (e.g. a quota-project header the service demands). Returns
+    "consumed" or the refusal reason."""
+    names = [p["name"] for p in by_kind["path"]]
+    others = {p["name"] for kind in ("query", "header") for p in by_kind[kind]}
+    unknown = sorted(set(observe) - set(names) - others)
+    if unknown:
+        return ("an absent-name DELETE binds only parent path parameters and required "
+                "query/header parameters; no such parameter: "
+                + ", ".join(f"`{u}`" for u in unknown))
+    if names and names[-1] in observe:
+        return (f"`{names[-1]}` is the resource's own name and stays the absent name — binding "
+                "it would aim the DELETE at a named resource (bind only parent path parameters)")
+    return "consumed"
+
+
 def build_operation(spec, base_url, path, verb, op, shared_params, global_security, secret_name,
                     observe_absent_delete=False,
                     observe=None):
@@ -942,8 +975,12 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
     if observe is not None:
         # Read-only by rule: an observation must not create state during ingestion — only GET is
         # eligible (a HEAD carries no body to project); unbound path parameters and stray
-        # bindings refuse with the reason; nothing is ever guessed.
-        if verb != "GET":
+        # bindings refuse with the reason; nothing is ever guessed. The one exception is the
+        # absent-name DELETE, which may bind its PARENT path parameters (see
+        # _absent_delete_bindings): the observation stays effect-free.
+        if verb == "DELETE" and observe_absent_delete:
+            observe_status = _absent_delete_bindings(by_kind, observe)
+        elif verb != "GET":
             observe_status = ("observation-sourced examples are read-only — a live "
                               f"`{verb}` during ingestion would "
                               + ("carry no body to project" if verb == "HEAD"
@@ -981,16 +1018,38 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
             # what THIS service answered (404/204/200 differ by service, and the record says
             # so). Nothing is asserted the description did not say: the description licenses
             # the shape, the observation supplies the value — the schema-projection split.
+            # Bound parent path parameters (--observe-arg) replace the absent name in the probe
+            # and the DELETE alike; the resource's own name always stays absent.
+            bound = observe if observe_status == "consumed" else {}
+            del_args = list(example["args"])
             probe_path = path
-            for pp in by_kind["path"]:
-                probe_path = probe_path.replace("{" + pp["name"] + "}", "gw7-absent-x")
+            for i, pp in enumerate(by_kind["path"]):
+                value = bound.get(pp["name"], "gw7-absent-x")
+                del_args[1 + i] = {"kind": "string", "value": value}
+                probe_path = probe_path.replace("{" + pp["name"] + "}", _pct(value))
+            # Bound query/header values override the spec-derived defaults; bound headers ride on
+            # the probe too, so it asks the same question the DELETE will.
+            pos = 1 + len(by_kind["path"])
+            probe_query, probe_headers = [], []
+            for kind in ("query", "header"):
+                for qp in by_kind[kind]:
+                    if qp["name"] in bound and del_args[pos]["kind"] == "string":
+                        del_args[pos] = {"kind": "string", "value": bound[qp["name"]]}
+                    if kind == "query":
+                        probe_query.append(f"{_pct(qp['name'])}={_pct(str(del_args[pos]['value']))}")
+                    elif qp["name"] in bound:
+                        probe_headers.append((qp["name"], bound[qp["name"]]))
+                    pos += 1
+            if probe_query:
+                probe_path += "?" + "&".join(probe_query)
             lead0 = "query/lookup" if verb in _READ_VERBS else "io/network/http"
             return ("ok", [], notes, [{
                 "kind": "absent-delete", "name": op_id, "type_ast": type_ast,
-                "body_ast": body_ast, "args": example["args"], "effect": effect,
+                "body_ast": body_ast, "args": del_args, "effect": effect,
                 "intent": intent + _intent_ext(lead0, op_id), "hint": _param_name(op_id),
                 "probe_path": probe_path,
                 "probe_header": auth[1] if auth[0] == "header" else None,
+                "probe_headers": probe_headers,
                 "notes": notes,
             }], observe_status)
         return ("skip", op_id,
@@ -1505,6 +1564,20 @@ def materialize_schema_projection(p, out_dir, secrets, oauth_ids=(),
     return True, record
 
 
+def probe_ssl_context():
+    """The TLS context for the absence probe, matched to what `nl-validator` trusts for the DELETE
+    itself: the default roots, plus every certificate in `NL_CA_FILE` when it is set (an
+    operator-pinned private CA, e.g. a Kubernetes cluster CA). `None` = urllib's default. A named
+    file that cannot be loaded raises — never a silent fallback to the default roots."""
+    ca_file = os.environ.get("NL_CA_FILE")
+    if not ca_file:
+        return None
+    import ssl
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=ca_file)
+    return context
+
+
 def materialize_absent_delete(p, out_dir, secrets, oauth_ids=(),
                               blob_threshold=BLOB_THRESHOLD_DEFAULT):
     """The live OBSERVATION gate for a path-parameterised DELETE documenting no 404
@@ -1524,9 +1597,15 @@ def materialize_absent_delete(p, out_dir, secrets, oauth_ids=(),
         for n, v in secrets:
             hvalue = hvalue.replace("{{secret:%s}}" % n, v)
         headers[hname] = hvalue
+    for hname, hvalue in p.get("probe_headers", []):
+        headers[hname] = hvalue
     req = urllib.request.Request(probe_url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        context = probe_ssl_context()
+    except (OSError, ValueError) as e:
+        return False, f"absence probe: NL_CA_FILE unusable: {e}", None
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=context) as resp:
             probe_status = resp.status
     except urllib.error.HTTPError as e:
         probe_status = e.code
@@ -1650,7 +1729,10 @@ def main(argv=None):
                          "finding 11's constructive half). Repeatable; the rightmost dot before "
                          "`=` splits opId from param. Read-only by rule — a mutating verb, an "
                          "unbound path parameter, or a binding that touches nothing refuses "
-                         "with the reason. Requires --verify-against.")
+                         "with the reason; the one exception is an --observe-absent-delete "
+                         "DELETE, which may bind its PARENT path parameters (project, "
+                         "location) while its last one, the resource's own name, stays absent. "
+                         "Requires --verify-against.")
     ap.add_argument("--observe-absent-delete", action="store_true",
                     help="opt-in (evolution/gcp-sdk-poc proposal 02): a path-parameterised "
                          "DELETE documenting no 404 — otherwise refused, since no "

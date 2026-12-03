@@ -59,8 +59,17 @@
                 {
                   "args": [
                     {
-                      "kind": "var",
-                      "name": "name"
+                      "args": [
+                        {
+                          "kind": "var",
+                          "name": "name"
+                        }
+                      ],
+                      "fn": {
+                        "kind": "var",
+                        "name": "url_encode"
+                      },
+                      "kind": "app"
                     }
                   ],
                   "fn": {
