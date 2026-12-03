@@ -1170,6 +1170,52 @@ class ObserveAbsentDeleteTest(unittest.TestCase):
         self.assertTrue(ex["trace"].startswith("trc_"))
 
 
+    def _scoped_spec(self):
+        # A Discovery-shaped DELETE under a parent scope (projects/{p}/secrets/{s}): the parent
+        # may be bound, the resource's own name stays absent.
+        spec = self._spec(self.base, {})
+        op = self._delete_op()
+        op["parameters"].insert(0, {"name": "scope", "in": "path", "required": True,
+                                    "schema": {"type": "string"}})
+        spec["paths"] = {"/scopes/{scope}/items/{name}": {"delete": op}}
+        return spec
+
+    def test_parent_binding_reaches_probe_and_delete(self):
+        # GCP answers 403 for an absent PROJECT before it looks for the resource, so the
+        # unbound observation records the wrong absence. A bound parent puts the real scope in
+        # both the probe and the DELETE; the last path parameter stays `gw7-absent-x`.
+        tmp, code = self._main(self._scoped_spec(),
+                               ["--verify-against", self.base, "--observe-absent-delete",
+                                "--observe-arg", "deleteItem.scope=real scope"])
+        self.assertEqual(code, 0)
+        rec = json.load(open(Path(tmp) / "deleteitem.v0.2.json"))
+        ex = rec["examples"][0]
+        self.assertEqual(ex["args"][1], {"kind": "string", "value": "real scope"})
+        self.assertEqual(ex["args"][2], {"kind": "string", "value": "gw7-absent-x"})
+        trace = json.load(open(Path(tmp) / "trace-deleteitem-0.json"))
+        self.assertTrue(trace["ops"][0]["detail"]["url"].endswith(
+            "/scopes/real%20scope/items/gw7-absent-x"), trace["ops"][0]["detail"]["url"])
+        r = subprocess.run([str(VALIDATOR), "run", str(Path(tmp) / "deleteitem.v0.2.json"),
+                            "--records", tmp], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_binding_the_resource_name_refuses(self):
+        # The last path parameter is the resource's own name: binding it would aim the DELETE
+        # at a named resource, so it refuses before any live call and writes no record.
+        tmp, code = self._main(self._scoped_spec(),
+                               ["--verify-against", self.base, "--observe-absent-delete",
+                                "--observe-arg", "deleteItem.name=something"])
+        self.assertNotEqual(code, 0)
+        self.assertFalse((Path(tmp) / "deleteitem.v0.2.json").exists())
+
+    def test_delete_binding_without_flag_still_refuses(self):
+        # Without --observe-absent-delete the DELETE itself is refused (finding 11), binding or not.
+        spec = self._scoped_spec()
+        _built, _skipped, _pending, report = oi.walk(spec, None,
+                                                     observe_map={"deleteItem": {"scope": "s"}})
+        self.assertIn("documents no 404", report["deleteItem"])
+
+
 class TokenBindingTests(unittest.TestCase):
     """parse_tokens / bound_secrets — the per-scheme credential grammar (offline)."""
 
