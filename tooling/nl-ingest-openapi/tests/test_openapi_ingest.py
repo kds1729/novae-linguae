@@ -1208,6 +1208,21 @@ class ObserveAbsentDeleteTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse((Path(tmp) / "deleteitem.v0.2.json").exists())
 
+    def test_resource_name_is_last_in_the_template(self):
+        # Kubernetes declares `name` before `namespace` although the path ends in `{name}`: the
+        # resource's own name is the LAST placeholder in the template, not the last declared.
+        spec = self._spec(self.base, {})
+        op = self._delete_op()
+        op["parameters"].append({"name": "scope", "in": "path", "required": True,
+                                 "schema": {"type": "string"}})  # declared after `name`
+        spec["paths"] = {"/scopes/{scope}/items/{name}": {"delete": op}}
+        tmp, code = self._main(spec, ["--verify-against", self.base, "--observe-absent-delete",
+                                      "--observe-arg", "deleteItem.scope=s1"])
+        self.assertEqual(code, 0)
+        trace = json.load(open(Path(tmp) / "trace-deleteitem-0.json"))
+        self.assertTrue(trace["ops"][0]["detail"]["url"].endswith("/scopes/s1/items/gw7-absent-x"),
+                        trace["ops"][0]["detail"]["url"])
+
     def test_header_binding_reaches_delete(self):
         # A required header (GCP's x-goog-user-project quota header) may be bound on an
         # absent-name DELETE; the bound value replaces the spec-derived default.
