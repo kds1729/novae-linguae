@@ -756,13 +756,16 @@ def _absent_delete_bindings(by_kind, observe):
     so the observation records what the service answers for an absent resource in a real scope,
     not for an absent scope (GCP answers 403 for a project that does not exist, before it ever
     looks for the resource). The LAST path parameter is the resource's own name and stays the
-    absent name: binding it would aim a DELETE at a named resource. Returns "consumed" or the
-    refusal reason."""
+    absent name: binding it would aim a DELETE at a named resource. Required query and header
+    parameters may be bound too (e.g. a quota-project header the service demands). Returns
+    "consumed" or the refusal reason."""
     names = [p["name"] for p in by_kind["path"]]
-    unknown = sorted(set(observe) - set(names))
+    others = {p["name"] for kind in ("query", "header") for p in by_kind[kind]}
+    unknown = sorted(set(observe) - set(names) - others)
     if unknown:
-        return ("an absent-name DELETE binds only parent path parameters; no such path "
-                "parameter: " + ", ".join(f"`{u}`" for u in unknown))
+        return ("an absent-name DELETE binds only parent path parameters and required "
+                "query/header parameters; no such parameter: "
+                + ", ".join(f"`{u}`" for u in unknown))
     if names and names[-1] in observe:
         return (f"`{names[-1]}` is the resource's own name and stays the absent name — binding "
                 "it would aim the DELETE at a named resource (bind only parent path parameters)")
@@ -1024,6 +1027,21 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
                 value = bound.get(pp["name"], "gw7-absent-x")
                 del_args[1 + i] = {"kind": "string", "value": value}
                 probe_path = probe_path.replace("{" + pp["name"] + "}", _pct(value))
+            # Bound query/header values override the spec-derived defaults; bound headers ride on
+            # the probe too, so it asks the same question the DELETE will.
+            pos = 1 + len(by_kind["path"])
+            probe_query, probe_headers = [], []
+            for kind in ("query", "header"):
+                for qp in by_kind[kind]:
+                    if qp["name"] in bound and del_args[pos]["kind"] == "string":
+                        del_args[pos] = {"kind": "string", "value": bound[qp["name"]]}
+                    if kind == "query":
+                        probe_query.append(f"{_pct(qp['name'])}={_pct(str(del_args[pos]['value']))}")
+                    elif qp["name"] in bound:
+                        probe_headers.append((qp["name"], bound[qp["name"]]))
+                    pos += 1
+            if probe_query:
+                probe_path += "?" + "&".join(probe_query)
             lead0 = "query/lookup" if verb in _READ_VERBS else "io/network/http"
             return ("ok", [], notes, [{
                 "kind": "absent-delete", "name": op_id, "type_ast": type_ast,
@@ -1031,6 +1049,7 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
                 "intent": intent + _intent_ext(lead0, op_id), "hint": _param_name(op_id),
                 "probe_path": probe_path,
                 "probe_header": auth[1] if auth[0] == "header" else None,
+                "probe_headers": probe_headers,
                 "notes": notes,
             }], observe_status)
         return ("skip", op_id,
@@ -1577,6 +1596,8 @@ def materialize_absent_delete(p, out_dir, secrets, oauth_ids=(),
         hname, hvalue = p["probe_header"]
         for n, v in secrets:
             hvalue = hvalue.replace("{{secret:%s}}" % n, v)
+        headers[hname] = hvalue
+    for hname, hvalue in p.get("probe_headers", []):
         headers[hname] = hvalue
     req = urllib.request.Request(probe_url, headers=headers, method="GET")
     try:

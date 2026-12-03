@@ -1208,6 +1208,23 @@ class ObserveAbsentDeleteTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse((Path(tmp) / "deleteitem.v0.2.json").exists())
 
+    def test_header_binding_reaches_delete(self):
+        # A required header (GCP's x-goog-user-project quota header) may be bound on an
+        # absent-name DELETE; the bound value replaces the spec-derived default.
+        spec = self._scoped_spec()
+        op = spec["paths"]["/scopes/{scope}/items/{name}"]["delete"]
+        op["parameters"].append({"name": "x-goog-user-project", "in": "header", "required": True,
+                                 "schema": {"type": "string"}})
+        tmp, code = self._main(spec, ["--verify-against", self.base, "--observe-absent-delete",
+                                      "--observe-arg", "deleteItem.scope=s1",
+                                      "--observe-arg", "deleteItem.x-goog-user-project=quota-p"])
+        self.assertEqual(code, 0)
+        ex = json.load(open(Path(tmp) / "deleteitem.v0.2.json"))["examples"][0]
+        self.assertEqual(ex["args"][3], {"kind": "string", "value": "quota-p"})
+        trace = json.load(open(Path(tmp) / "trace-deleteitem-0.json"))
+        sent = {h["name"]: h["value"] for h in trace["ops"][0]["detail"]["headers"]}
+        self.assertEqual(sent.get("x-goog-user-project"), "quota-p")
+
     def test_delete_binding_without_flag_still_refuses(self):
         # Without --observe-absent-delete the DELETE itself is refused (finding 11), binding or not.
         spec = self._scoped_spec()
