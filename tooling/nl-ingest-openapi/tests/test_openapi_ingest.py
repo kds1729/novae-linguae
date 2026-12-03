@@ -1170,6 +1170,69 @@ class ObserveAbsentDeleteTest(unittest.TestCase):
         self.assertTrue(ex["trace"].startswith("trc_"))
 
 
+    def _scoped_spec(self):
+        # A Discovery-shaped DELETE under a parent scope (projects/{p}/secrets/{s}): the parent
+        # may be bound, the resource's own name stays absent.
+        spec = self._spec(self.base, {})
+        op = self._delete_op()
+        op["parameters"].insert(0, {"name": "scope", "in": "path", "required": True,
+                                    "schema": {"type": "string"}})
+        spec["paths"] = {"/scopes/{scope}/items/{name}": {"delete": op}}
+        return spec
+
+    def test_parent_binding_reaches_probe_and_delete(self):
+        # GCP answers 403 for an absent PROJECT before it looks for the resource, so the
+        # unbound observation records the wrong absence. A bound parent puts the real scope in
+        # both the probe and the DELETE; the last path parameter stays `gw7-absent-x`.
+        tmp, code = self._main(self._scoped_spec(),
+                               ["--verify-against", self.base, "--observe-absent-delete",
+                                "--observe-arg", "deleteItem.scope=real scope"])
+        self.assertEqual(code, 0)
+        rec = json.load(open(Path(tmp) / "deleteitem.v0.2.json"))
+        ex = rec["examples"][0]
+        self.assertEqual(ex["args"][1], {"kind": "string", "value": "real scope"})
+        self.assertEqual(ex["args"][2], {"kind": "string", "value": "gw7-absent-x"})
+        trace = json.load(open(Path(tmp) / "trace-deleteitem-0.json"))
+        self.assertTrue(trace["ops"][0]["detail"]["url"].endswith(
+            "/scopes/real%20scope/items/gw7-absent-x"), trace["ops"][0]["detail"]["url"])
+        r = subprocess.run([str(VALIDATOR), "run", str(Path(tmp) / "deleteitem.v0.2.json"),
+                            "--records", tmp], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_binding_the_resource_name_refuses(self):
+        # The last path parameter is the resource's own name: binding it would aim the DELETE
+        # at a named resource, so it refuses before any live call and writes no record.
+        tmp, code = self._main(self._scoped_spec(),
+                               ["--verify-against", self.base, "--observe-absent-delete",
+                                "--observe-arg", "deleteItem.name=something"])
+        self.assertNotEqual(code, 0)
+        self.assertFalse((Path(tmp) / "deleteitem.v0.2.json").exists())
+
+    def test_header_binding_reaches_delete(self):
+        # A required header (GCP's x-goog-user-project quota header) may be bound on an
+        # absent-name DELETE; the bound value replaces the spec-derived default.
+        spec = self._scoped_spec()
+        op = spec["paths"]["/scopes/{scope}/items/{name}"]["delete"]
+        op["parameters"].append({"name": "x-goog-user-project", "in": "header", "required": True,
+                                 "schema": {"type": "string"}})
+        tmp, code = self._main(spec, ["--verify-against", self.base, "--observe-absent-delete",
+                                      "--observe-arg", "deleteItem.scope=s1",
+                                      "--observe-arg", "deleteItem.x-goog-user-project=quota-p"])
+        self.assertEqual(code, 0)
+        ex = json.load(open(Path(tmp) / "deleteitem.v0.2.json"))["examples"][0]
+        self.assertEqual(ex["args"][3], {"kind": "string", "value": "quota-p"})
+        trace = json.load(open(Path(tmp) / "trace-deleteitem-0.json"))
+        sent = {h["name"]: h["value"] for h in trace["ops"][0]["detail"]["headers"]}
+        self.assertEqual(sent.get("x-goog-user-project"), "quota-p")
+
+    def test_delete_binding_without_flag_still_refuses(self):
+        # Without --observe-absent-delete the DELETE itself is refused (finding 11), binding or not.
+        spec = self._scoped_spec()
+        _built, _skipped, _pending, report = oi.walk(spec, None,
+                                                     observe_map={"deleteItem": {"scope": "s"}})
+        self.assertIn("documents no 404", report["deleteItem"])
+
+
 class TokenBindingTests(unittest.TestCase):
     """parse_tokens / bound_secrets — the per-scheme credential grammar (offline)."""
 
@@ -1287,6 +1350,40 @@ class MultiSchemeAuthGateTest(unittest.TestCase):
     def test_binding_an_undeclared_scheme_refuses(self):
         tmp, code = self._ingest(["--token", "nosuch=x"])
         self.assertNotEqual(code, 0)
+
+
+class PathEncodingTest(unittest.TestCase):
+    """A path parameter's value is caller data: percent-encoded at run time like a query value,
+    so `a/b` cannot address a different resource. RFC 6570 `{+name}` stays raw by definition.
+    Evaluated for real (pure — the URL expression performs no effect)."""
+
+    def _url(self, template, args):
+        params = ["base"] + [m.lstrip("+") for m in __import__("re").findall(r"\{([^}]+)\}", template)]
+        body = {"kind": "lambda", "params": [{"name": oi._param_name(p)} for p in params],
+                "body": oi.url_builder(oi.b_var("base"), template)}
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / "body.json"
+            bp.write_text(json.dumps(body))
+            cmd = [str(VALIDATOR), "eval", str(bp)]
+            for i, v in enumerate(["https://svc.example"] + args):
+                ap = Path(td) / f"a{i}.json"
+                ap.write_text(json.dumps({"kind": "string", "value": v}))
+                cmd += ["--arg", str(ap)]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["value"]
+
+    def test_reserved_characters_in_a_path_value_are_encoded(self):
+        self.assertEqual(self._url("/b/{bucket}/o/{object}", ["bkt", "exports/a b?c#d"]),
+                         "https://svc.example/b/bkt/o/exports%2Fa%20b%3Fc%23d")
+
+    def test_unreserved_values_are_unchanged(self):
+        self.assertEqual(self._url("/items/{name}", ["gw6-never-created_1.x~"]),
+                         "https://svc.example/items/gw6-never-created_1.x~")
+
+    def test_reserved_expansion_stays_raw(self):
+        self.assertEqual(self._url("/v1/{+name}", ["projects/p/locations/l"]),
+                         "https://svc.example/v1/projects/p/locations/l")
 
 
 class ProbeTrustTest(unittest.TestCase):

@@ -1,6 +1,6 @@
 {
   "schema_version": "0.2.0",
-  "hash": "fn_075f29a6e6191bdfd6e299b2c08b6e81cbd4424dd909383ad212af329769a73d",
+  "hash": "fn_58eba62b094cc004e34ec85f684d532e2e0003ba77be514dc55c80ae8b4ba985",
   "name_hints": [
     "item_status",
     "get_item_status"
@@ -56,6 +56,6 @@
     "query/lookup"
   ],
   "derived_from": null,
-  "supersedes": null,
-  "body_hash": "expr_19ea0b5ff7b5a1f436c2967386ff23feb6cc6f1a0192b8e0cb916b5665c1de0d"
+  "supersedes": "fn_075f29a6e6191bdfd6e299b2c08b6e81cbd4424dd909383ad212af329769a73d",
+  "body_hash": "expr_7d0f1b6dcadd13582777a0bb8742a98ec65a5862608e4530e8e5d6f5de3afe1a"
 }
