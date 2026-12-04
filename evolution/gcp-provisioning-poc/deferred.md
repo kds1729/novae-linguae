@@ -61,9 +61,9 @@ and runtime settings are.
 
 **Reopens when:** a real pet is in hand and a replacement plate is provisionable.
 
-## 3. The test provisioning — design settled 2026-11-12; the account is the author's call at the phase-4 gate
+## 3. The test provisioning — settled 2026-11-12
 
-**Raised 2026-11-10; settled by decision 36, except the account.** A test provisioning runs the chef's **harness
+**Raised 2026-11-10; settled by decision 36.** A test provisioning runs the chef's **harness
 plate** (the dish under test plus an offered dish for each input wire) under a test instance and scrubs it; it
 passes when every step ran, every resource reached `ready`, the outputs were produced and the scrub receipt
 confirms everything gone; the attestation records enough to reproduce it. The **attester** runs it against an
@@ -72,17 +72,6 @@ refreshes are chefs then attesters, and nobody is obliged. Composites are tested
 carries a cause class: a dish fault marks the dish unprovisionable, an environment fault is no verdict. Cadence is
 an item-8 knob on both sides. Recorded in the charter (R5) and the glossary (**Test provisioning**, **Harness
 plate**, **Attester**, **Provisioning attestation**).
-
-**Still the author's.** Which cloud account and identity this module's own phase 4 uses. Phases 2 and 3 need none
-(phase 3 runs against the in-repo fake service). On record: the author's 2026-08-20 cloud policy (AWS only, on
-the personal account; no further Google Cloud on the work identity's billing), and the instruction that the
-account is settled when the plan reaches implementation. Options recorded for the phase-4 gate:
-1. A personal Google Cloud account with its own billing, used only as this module's attester.
-2. The existing personal AWS account, through the operations the AWS modules already certified; the mechanism is
-   cloud-neutral, so the live slice would run on a different cloud from the worked example.
-3. No live slice: the module closes at phase 3, and phase 4 stays open for a future attester.
-
-**Decided when:** phase 3 closes.
 
 ## 4. Instance generation by policy — settled 2026-11-12
 
@@ -160,8 +149,8 @@ re-ingested API description is new material for the chef, not a verdict; a faile
 run, not the dish. Recovery is the equivalent re-provisioning already decided, with the successor dish among the
 candidates; the ripple through composites is the variation chain, re-authored by the chef. An optional
 succession annotation links successor to predecessor for the consigliere. The user's point stands in the
-charter: drift is a community problem — every cloud API change means somebody refreshes the catalog; who runs
-it and who pays is answered with item 3. Recorded in the charter (R4, lifecycle 7.1, Fit) and the glossary
+charter: drift is a community problem — every cloud API change means somebody refreshes the catalog.
+Recorded in the charter (R4, lifecycle 7.1, Fit) and the glossary
 (**Recipe**, **Dish**, **Succession annotation**, **Catalog refresh**).
 
 ## 10. Layer-1 gaps this module needs closed — shaped 2026-11-12; blocks phase 3

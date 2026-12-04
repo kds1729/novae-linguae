@@ -10,7 +10,7 @@
   (`compose`, `assemble`).
 - **Provenance:** the concept was dictated by the author on 2026-11-10 and refined in discussion the same
   day; the vocabulary is in [`glossary.md`](glossary.md), the open questions in [`deferred.md`](deferred.md).
-  Target cloud: Google Cloud Platform. No cloud account is bound yet.
+  Target cloud: Google Cloud Platform.
 - **Resolution:** —
 
 ## 1. Purpose
@@ -321,9 +321,7 @@ sits in layer 4 and, for waivers, with a person.
 
 ## 9. Open questions
 
-Maintained in [`deferred.md`](deferred.md). As of 2026-11-12 every item is settled or shaped. The one thing
-that blocks implementation, as opposed to discussion, is which cloud account this module's own phase 4 uses as
-its attester; it is the author's decision at the phase-4 gate, with three options recorded under item 3. The
+Maintained in [`deferred.md`](deferred.md). As of 2026-11-12 every item is settled or shaped. The
 five layer-1 gaps (a `ready` state, a planner, mid-plan waits, authored refinements, a `secret` scalar type) are
 shaped (decision 34) and are built at the start of phase 3.
 

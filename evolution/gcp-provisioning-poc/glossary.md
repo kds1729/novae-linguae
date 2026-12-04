@@ -253,8 +253,7 @@ fault from an environment fault.
 
 **Provisionable as of.** Whether a dish can still be provisioned is dated evidence, not a permanent property: a content
 address preserves a dish's description forever, not the cloud's willingness to accept it. Renewed by test
-provisioning runs; the cadence is policy. Where it runs, what it
-costs, and under what account: not yet decided.
+provisioning runs; the cadence is policy.
 
 **Wire.** A reference between needs ("this service needs that database"). In a needs list it names an
 abstract role. In a plate it is resolved to dish output → dish input, type-checked. Inside a dish the same
