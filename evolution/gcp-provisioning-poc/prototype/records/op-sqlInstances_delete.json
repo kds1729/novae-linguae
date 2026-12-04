@@ -1,0 +1,95 @@
+{
+ "schema_version": "0.2.0",
+ "name_hints": [
+  "sql_instances_delete"
+ ],
+ "signature": {
+  "type": {
+   "kind": "fn",
+   "params": [
+    {
+     "kind": "builtin",
+     "name": "string"
+    },
+    {
+     "kind": "builtin",
+     "name": "string"
+    },
+    {
+     "kind": "builtin",
+     "name": "string"
+    }
+   ],
+   "result": {
+    "kind": "record",
+    "fields": [
+     {
+      "name": "body",
+      "type": {
+       "kind": "builtin",
+       "name": "string"
+      }
+     },
+     {
+      "name": "status",
+      "type": {
+       "kind": "builtin",
+       "name": "int"
+      }
+     }
+    ]
+   }
+  },
+  "refinements": [],
+  "effects": [
+   "net.write"
+  ],
+  "capabilities": [],
+  "terminates": "always"
+ },
+ "examples": [
+  {
+   "args": [
+    {
+     "kind": "string",
+     "value": "http://127.0.0.1:18878"
+    },
+    {
+     "kind": "string",
+     "value": "example"
+    },
+    {
+     "kind": "string",
+     "value": "never-created"
+    }
+   ],
+   "result": {
+    "kind": "record",
+    "fields": [
+     {
+      "name": "body",
+      "value": {
+       "kind": "string",
+       "value": "{\"error\": {\"code\": 404, \"message\": \"sqlInstances/never-created not found\"}}"
+      }
+     },
+     {
+      "name": "status",
+      "value": {
+       "kind": "int",
+       "value": 404
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "intent_tags": [
+  "io",
+  "io/network/http"
+ ],
+ "derived_from": null,
+ "supersedes": null,
+ "body_hash": "expr_410f9a26eea66601da814e03ea752d0cf7c3b6a2278a07f7d7bf4503f74391d0",
+ "hash": "fn_ecd094e0902d7ba92f07ce3fd056b9fb6484865a482f140ccd86c8f17ff56024"
+}

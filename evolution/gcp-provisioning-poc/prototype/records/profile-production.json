@@ -1,0 +1,63 @@
+{
+ "kind": "profile",
+ "schema_version": "0.1.0",
+ "name": "production",
+ "constraints": [
+  {
+   "of_kind": "kind_8ef4f6c65fa364c689dd5dd0a8a729c361e9c2d1213cbce7b32e352cfcace4c8",
+   "predicate": {
+    "kind": "app",
+    "op": "and",
+    "args": [
+     {
+      "kind": "app",
+      "op": "eq",
+      "args": [
+       {
+        "kind": "var",
+        "name": "ha"
+       },
+       {
+        "kind": "lit",
+        "value": true
+       }
+      ]
+     },
+     {
+      "kind": "app",
+      "op": "ge",
+      "args": [
+       {
+        "kind": "var",
+        "name": "regions"
+       },
+       {
+        "kind": "lit",
+        "value": 2
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "of_kind": "kind_663884e76fe522c6dc6e8bfa85470cb561f297782607546ff6ce179acdc96e93",
+   "predicate": {
+    "kind": "app",
+    "op": "ge",
+    "args": [
+     {
+      "kind": "var",
+      "name": "min_instances"
+     },
+     {
+      "kind": "lit",
+      "value": 1
+     }
+    ]
+   }
+  }
+ ],
+ "sharing": [],
+ "hash": "prof_ca40eb04e563dadf9fd423ddfa5677ca41dda7b2bcda526c72aff1a426b0aa3f"
+}

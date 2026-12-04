@@ -1,0 +1,112 @@
+{
+ "kind": "plate",
+ "schema_version": "0.1.0",
+ "needs_list": "needs_6851533b7be5dfd1ea26bb63f8d68ba1c2a1bade8774f19167bf47942cd4f70f",
+ "profile": "prof_ca40eb04e563dadf9fd423ddfa5677ca41dda7b2bcda526c72aff1a426b0aa3f",
+ "servings": [
+  {
+   "id": "s1",
+   "dish": "dish_7aaf4d36ba39acc1203668dc636c5415298c19ebf7498f90c97466a2c0a99aa4"
+  },
+  {
+   "id": "s2",
+   "dish": "dish_70866312884bdfee5c359465055a00d160021f8a0f015164d7b314eeed9f281e"
+  },
+  {
+   "id": "s3",
+   "dish": "dish_31e5a65a00732e3c95fd0d6df229de58ed4420601014c2dda0800426cb07b9ac"
+  },
+  {
+   "id": "s4",
+   "dish": "dish_5927bbd6bde3143fa0ee3ea77f0257e8e13fd09df79438bbf272ad4a716d6c22"
+  }
+ ],
+ "coverage": [
+  {
+   "need": "api-network",
+   "serving": "s1"
+  },
+  {
+   "need": "primary-db",
+   "serving": "s2"
+  },
+  {
+   "need": "assets",
+   "serving": "s3"
+  },
+  {
+   "need": "api",
+   "serving": "s4"
+  }
+ ],
+ "wires": [
+  {
+   "need": "primary-db",
+   "role": "lives-in",
+   "to": "api-network",
+   "output": {
+    "serving": "s1",
+    "port": "network"
+   },
+   "input": {
+    "serving": "s2",
+    "port": "network"
+   }
+  },
+  {
+   "need": "api",
+   "role": "lives-in",
+   "to": "api-network",
+   "output": {
+    "serving": "s1",
+    "port": "network"
+   },
+   "input": {
+    "serving": "s4",
+    "port": "network"
+   }
+  },
+  {
+   "need": "api",
+   "role": "reads-from",
+   "to": "primary-db",
+   "output": {
+    "serving": "s2",
+    "port": "endpoint"
+   },
+   "input": {
+    "serving": "s4",
+    "port": "database"
+   }
+  },
+  {
+   "need": "api",
+   "role": "reads-from",
+   "to": "primary-db",
+   "output": {
+    "serving": "s2",
+    "port": "credential"
+   },
+   "input": {
+    "serving": "s4",
+    "port": "credential"
+   }
+  },
+  {
+   "need": "api",
+   "role": "reads-from",
+   "to": "assets",
+   "output": {
+    "serving": "s3",
+    "port": "bucket"
+   },
+   "input": {
+    "serving": "s4",
+    "port": "assets"
+   }
+  }
+ ],
+ "overrides": [],
+ "cleanup_manifest": [],
+ "hash": "plate_0b49c8e27374c73da4e67ef1f6421fe7fdf8b3ae91f4fad53e59d3698edc988f"
+}

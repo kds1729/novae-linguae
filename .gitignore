@@ -38,3 +38,6 @@
 
 # quickstart.sh work dir
 .quickstart/
+
+# gcp-provisioning-poc phase-3 gate work directory (receipts and plans of local runs)
+evolution/gcp-provisioning-poc/prototype/run/

@@ -1,0 +1,167 @@
+{
+ "kind": "needs-list",
+ "schema_version": "0.1.0",
+ "name_hints": [
+  "webshop_api_prototype"
+ ],
+ "needs": [
+  {
+   "name": "api-network",
+   "of_kind": "kind_8fdbbbe050d22f79e07d271a563459cea5b6ac0d16d70ab0acd9a0315cb85ac7",
+   "constraints": {
+    "kind": "app",
+    "op": "eq",
+    "args": [
+     {
+      "kind": "var",
+      "name": "private_service_access"
+     },
+     {
+      "kind": "lit",
+      "value": true
+     }
+    ]
+   },
+   "wires": []
+  },
+  {
+   "name": "primary-db",
+   "of_kind": "kind_8ef4f6c65fa364c689dd5dd0a8a729c361e9c2d1213cbce7b32e352cfcace4c8",
+   "constraints": {
+    "kind": "app",
+    "op": "and",
+    "args": [
+     {
+      "kind": "app",
+      "op": "eq",
+      "args": [
+       {
+        "kind": "var",
+        "name": "engine"
+       },
+       {
+        "kind": "lit",
+        "value": {
+         "kind": "variant",
+         "tag": "Postgres"
+        }
+       }
+      ]
+     },
+     {
+      "kind": "app",
+      "op": "and",
+      "args": [
+       {
+        "kind": "app",
+        "op": "ge",
+        "args": [
+         {
+          "kind": "var",
+          "name": "major"
+         },
+         {
+          "kind": "lit",
+          "value": 15
+         }
+        ]
+       },
+       {
+        "kind": "app",
+        "op": "eq",
+        "args": [
+         {
+          "kind": "var",
+          "name": "encryption_at_rest"
+         },
+         {
+          "kind": "lit",
+          "value": true
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "wires": [
+    {
+     "role": "lives-in",
+     "to": "api-network"
+    }
+   ]
+  },
+  {
+   "name": "assets",
+   "of_kind": "kind_7914fcccba9480a3df14d63973ed65dbee6bdcc9cc01ae53a766d110af1aec3a",
+   "constraints": {
+    "kind": "app",
+    "op": "and",
+    "args": [
+     {
+      "kind": "app",
+      "op": "eq",
+      "args": [
+       {
+        "kind": "var",
+        "name": "versioning"
+       },
+       {
+        "kind": "lit",
+        "value": true
+       }
+      ]
+     },
+     {
+      "kind": "app",
+      "op": "eq",
+      "args": [
+       {
+        "kind": "var",
+        "name": "public_read"
+       },
+       {
+        "kind": "lit",
+        "value": false
+       }
+      ]
+     }
+    ]
+   },
+   "wires": []
+  },
+  {
+   "name": "api",
+   "of_kind": "kind_663884e76fe522c6dc6e8bfa85470cb561f297782607546ff6ce179acdc96e93",
+   "constraints": {
+    "kind": "app",
+    "op": "ge",
+    "args": [
+     {
+      "kind": "var",
+      "name": "max_concurrency"
+     },
+     {
+      "kind": "lit",
+      "value": 80
+     }
+    ]
+   },
+   "wires": [
+    {
+     "role": "lives-in",
+     "to": "api-network"
+    },
+    {
+     "role": "reads-from",
+     "to": "primary-db"
+    },
+    {
+     "role": "reads-from",
+     "to": "assets"
+    }
+   ]
+  }
+ ],
+ "hash": "needs_6851533b7be5dfd1ea26bb63f8d68ba1c2a1bade8774f19167bf47942cd4f70f"
+}

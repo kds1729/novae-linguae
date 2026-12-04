@@ -1,0 +1,47 @@
+{
+ "kind": "kind",
+ "schema_version": "0.1.0",
+ "name": "network",
+ "attributes": {
+  "kind": "record",
+  "fields": [
+   {
+    "name": "nat",
+    "type": {
+     "kind": "builtin",
+     "name": "bool"
+    }
+   },
+   {
+    "name": "private_service_access",
+    "type": {
+     "kind": "builtin",
+     "name": "bool"
+    }
+   },
+   {
+    "name": "subnets",
+    "type": {
+     "kind": "builtin",
+     "name": "nat"
+    }
+   }
+  ]
+ },
+ "attribute_docs": [
+  {
+   "name": "nat",
+   "doc": "outbound NAT provided"
+  },
+  {
+   "name": "private_service_access",
+   "doc": "managed services can attach by private address"
+  },
+  {
+   "name": "subnets",
+   "doc": "subnets it comes with"
+  }
+ ],
+ "supersedes": null,
+ "hash": "kind_8fdbbbe050d22f79e07d271a563459cea5b6ac0d16d70ab0acd9a0315cb85ac7"
+}

@@ -1,0 +1,76 @@
+{
+ "kind": "kind",
+ "schema_version": "0.1.0",
+ "name": "relational-database",
+ "attributes": {
+  "kind": "record",
+  "fields": [
+   {
+    "name": "encryption_at_rest",
+    "type": {
+     "kind": "builtin",
+     "name": "bool"
+    }
+   },
+   {
+    "name": "engine",
+    "type": {
+     "kind": "sum",
+     "variants": [
+      {
+       "tag": "Postgres"
+      },
+      {
+       "tag": "Mysql"
+      }
+     ]
+    }
+   },
+   {
+    "name": "ha",
+    "type": {
+     "kind": "builtin",
+     "name": "bool"
+    }
+   },
+   {
+    "name": "major",
+    "type": {
+     "kind": "builtin",
+     "name": "nat"
+    }
+   },
+   {
+    "name": "regions",
+    "type": {
+     "kind": "builtin",
+     "name": "nat"
+    }
+   }
+  ]
+ },
+ "attribute_docs": [
+  {
+   "name": "encryption_at_rest",
+   "doc": "stored data encrypted"
+  },
+  {
+   "name": "engine",
+   "doc": "the engine"
+  },
+  {
+   "name": "ha",
+   "doc": "automatic failover"
+  },
+  {
+   "name": "major",
+   "doc": "its major version"
+  },
+  {
+   "name": "regions",
+   "doc": "regions holding a copy"
+  }
+ ],
+ "supersedes": null,
+ "hash": "kind_8ef4f6c65fa364c689dd5dd0a8a729c361e9c2d1213cbce7b32e352cfcace4c8"
+}

@@ -38,10 +38,17 @@ A function record's `signature.refinements[]` may carry, alongside the value ref
   step's parameter-keyed `bucket(bucket)`, which is what lets the create discharge the read. A
   body argument that is not a JSON object carrying the field is a malformed plan/declaration pair:
   an **error**, never a verdict (the resource the call is declared to affect would be unnamed).
-- **`state`** is `exists` or `absent` — deliberately the whole v0.1 state vocabulary. It covers
-  the driver cases (create/verify/delete lifecycles, requires-a-VPC/guarantees-a-subnet); richer
-  state (attributes, quantities, ownership) is future vocabulary, earned by a driver, not
-  anticipated.
+- **`state`** is `exists`, `absent`, or `ready`. `exists`/`absent` were the whole v0.1
+  vocabulary and cover create/verify/delete lifecycles and requires-a-VPC/guarantees-a-subnet.
+  **`ready`** (earned by [`evolution/gcp-provisioning-poc`](../evolution/gcp-provisioning-poc/)
+  proposal 01) means the resource exists **and is usable**: a database instance RUNNABLE, a
+  certificate ACTIVE, a peering ESTABLISHED. It has one axiom: **`ready` implies `exists`**. The
+  driver: a managed database's create call returns while the instance is still provisioning, and
+  a service started against it fails. With only `exists`, a plan that starts the service right
+  after the create would check sound and fail at run time, or pass one day and fail the next.
+  Attribute states (a replica caught up) were considered and not added: every case examined is
+  the readiness of a resource of its own class. Richer state (attributes, quantities, ownership)
+  stays future vocabulary, earned by a driver.
 
 ## Plan checking (`nl-validator check-plan`)
 
@@ -71,13 +78,60 @@ arguments, and **symbolically executes** the sequence over a ground-resource sta
   from). A requirement the state says **nothing** about is collected as `UNKNOWN` — the plan is
   `UNVERIFIABLE`, never silently passed (state the missing assumption or reorder the plan);
 - a step's `ensures` updates the symbolic state (later ensures overwrite earlier ones — the world
-  moves);
+  moves; a later `exists` therefore leaves readiness unestablished again);
 - a plan whose every requirement discharges is `PLAN-SOUND`.
+
+**Satisfaction with `ready`.** A requirement of `exists` is met by a known `exists` or `ready`; a
+requirement of `ready` only by a known `ready`; `absent` only by `absent`. A `ready` requirement
+on a resource known only to **exist** is `UNKNOWN`, not a contradiction: the resource may well
+become usable, but nothing in the plan establishes that it has. The plan is `UNVERIFIABLE`, and
+the report names readiness as what is missing. `ready` against `absent`, either way round, is a
+contradiction and rejects. An `ensures (g, ready)` is written by a step that observes readiness
+(a wait step) or by an operation whose documented success already means usable (rare, and stated
+by its author). A state outside the vocabulary is a malformed declaration: an error, never a
+verdict.
 
 Ground resources compare by class + canonical key values, so `item("widget")` and `item("gone")`
 never collide. Steps' argument counts are checked against the record's parameters; value
 refinements (`pre`/`post`) are out of the plan checker's scope (they are `check-refinement`'s,
 per record).
+
+## Plans built from recipes (proposals 02–04 of `evolution/gcp-provisioning-poc`)
+
+Four additive extensions let a plan be **derived** (by a planner, from authored contracts) rather
+than written by hand. A plan using none of them is a v0.1 plan and decides exactly as before.
+
+- **Refinement overlays.** Ingested operations carry no world refinements (81 of 81 in the
+  gcp-sdk-poc measurement); the contracts live in whatever composes them (a recipe). An operation
+  step may therefore carry its own `refinements`: requires/ensures checked **in addition to** the
+  target record's. Their key parts are `lit`, `arg` (`{"kind": "arg", "index": i}`, a positional
+  argument) or `body-field` with `arg` in place of `param`. The operation's record stays what its
+  API description says; the overlay is the composer's declaration, priced by whoever attests the
+  composition.
+- **Run-time arguments.** Some argument values exist only once earlier steps have run (a
+  server-assigned link) or only inside the run (a generated credential). A step may carry the
+  variant `Later` (payload: `"<label>.<output>"`), `LaterJson` (payload: a JSON body template with
+  `{{<label>.<output>}}` and `{{secret}}` placeholders) or `Secret`. They count toward arity and
+  are otherwise opaque: a world key that would read one is an error (`key-not-literal`), never a
+  verdict. A `body-field` key grounds from a `LaterJson` template's **literal** fields, so a
+  create whose body also carries a placeholder still names its resource. Operation steps may
+  carry a `label` and `outputs` (`{name, path}` into the JSON response) for the executor; the
+  checker does not read them.
+- **Wait steps.** `{ "kind": "wait", "resource", "until": "ready" | "absent", "probe": {target,
+  args}, "ready_when"?: {path, equals}, "interval_seconds", "limit_seconds" }` is the **only**
+  observation inside a plan, declared at plan time. Symbolically, `until: ready` is
+  `requires (resource, exists)` then `ensures (resource, ready)`, and `until: absent` is just
+  `ensures (resource, absent)`. At run time the executor polls the probe every `interval_seconds`
+  until the declared field holds (or the probe answers 404, for `absent`), and fails the step as
+  `wait-timeout` after `limit_seconds`. The plan is therefore PLAN-SOUND *conditionally on its
+  waits completing in time*; a timeout is a named failure, never a silent pass. The probe must
+  resolve, match its arity, and take only literal arguments; a wait until `ready` must say which
+  field means usable (`ready_when`).
+- **Waves.** An optional `waves` groups step indices; `steps` must be the waves flattened in
+  order. Steps in one wave may run **concurrently**, so each is checked against the state at the
+  **start** of its wave. A requirement that only a same-wave step establishes is `REJECTED` (a
+  same-wave dependency), and so are two same-wave steps ensuring different states of one resource
+  (a race). Without `waves` every step is its own wave: the sequential check unchanged.
 
 ## Honest grading — what is verified, what is testimony
 
@@ -125,6 +179,21 @@ call is a POST, so a probe's declared effect is `net.write` even though what it 
 "read-only" is then the operator's declaration (the grant), not the effect name — the same
 measurement `nl-ingest-smithy --readonly` records.
 
+**Observing `ready`.** Existence is decided by status alone; usability is not, so it needs a
+declaration. `check-plan --ready-when <class>=<path.to.field>=<VALUE>` declares, for a probed
+class, which field of the probe's JSON response body carries which value when the resource is
+usable (`--ready-when sql-instance=state=RUNNABLE`). The class's probe then returns the `http`
+builtin's `{status, body}` record instead of a bare status: a 2xx whose body carries the value is
+observed `ready`, any other 2xx `exists`, 404 `absent`. A string field compares by its text, a
+number or bool by its JSON rendering; a path segment that is a decimal number indexes an array.
+Observations are judged by the same satisfaction rule as requirements: an observed `ready`
+confirms an `exists` assumption, and an observed `exists` refutes a `ready` one (the plan assumed
+a usable resource that is not usable now). A `ready` assumption about a class with **no**
+declaration cannot be confirmed: the read shows the resource exists, never that it is usable, so
+the assumption stays testimony and is stated as such. A declaration for a class with no probe is
+refused. Where shared readiness declarations live in the commons is a later, driver-gated step;
+the gcp-provisioning-poc carries them in its recipe records.
+
 **An audit is a plan of assumptions and no steps.** Stating every resource a teardown ensured
 absent as an `absent` assumption and probing it decides, in-language, whether the world is clean
 (every assumption OBSERVED) or names the leftover (PROBE-REFUTED) — the aws-ecosystem-poc
@@ -137,7 +206,9 @@ artifact (a monotone loosening, pending a driver).
 - **Ingestion** — API descriptions carry no pre/postconditions (the gcp-sdk-poc measurement:
   81 of 81 records with empty refinements), so the OpenAPI adapter honestly derives none. World
   refinements are authored, or come from richer future description formats.
-- **Richer state** than `exists`/`absent`, conditional contracts (a `DELETE`'s 404-vs-204 split),
+- **Richer state** than `exists`/`absent`/`ready`, conditional contracts (a `DELETE`'s 404-vs-204 split),
   and quantified resources ("some bucket") — future vocabulary, driver-gated.
-- **Mid-plan probing** — probes verify the *initial* world (the assumptions); observing
+- **General mid-plan probing** — probes verify the *initial* world (the assumptions); observing
   intermediate states would interleave reads with the plan's own effects, a different discipline.
+  The one exception is the declared wait step above, whose effect on the symbolic state is
+  exactly its declared `ensures`.

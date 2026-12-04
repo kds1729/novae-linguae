@@ -19,14 +19,14 @@ use serde_json::Value as J;
 use std::collections::HashMap;
 
 /// A ground resource: class + key values instantiated at a step's actual arguments.
-#[derive(Clone, PartialEq)]
-struct Ground {
-    class: String,
-    key: Vec<J>,
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Ground {
+    pub(crate) class: String,
+    pub(crate) key: Vec<J>,
 }
 
 impl Ground {
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let parts: Vec<String> = self.key.iter().map(crate::plan::render_value).collect();
         format!("{}({})", self.class, parts.join(", "))
     }
@@ -59,7 +59,7 @@ pub struct PlanReport {
     pub outcome: PlanOutcome,
 }
 
-fn lambda_params(body: &J) -> Option<Vec<String>> {
+pub(crate) fn lambda_params(body: &J) -> Option<Vec<String>> {
     if body.get("kind").and_then(|k| k.as_str()) != Some("lambda") {
         return None;
     }
@@ -72,10 +72,42 @@ fn lambda_params(body: &J) -> Option<Vec<String>> {
     )
 }
 
-/// Instantiate a declared resource at a step's actual arguments: `var` key parts substitute the
-/// argument at the parameter's position, `lit` parts stand as themselves. Errors (not verdicts):
-/// a key naming an unknown parameter is a malformed declaration, not a world question.
-fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
+/// The run-time argument forms a plan step may carry (proposals 02 and 05): `Later` names an
+/// earlier step's output (`<label>.<output>`), `LaterJson` is a JSON body template whose
+/// `{{<label>.<output>}}` / `{{secret}}` placeholders the kitchen fills, `Secret` is a value
+/// generated inside the run. The checker treats them as opaque: a world key may never read one.
+pub fn run_time_tag(arg: &J) -> Option<&str> {
+    if arg.get("kind").and_then(|k| k.as_str()) != Some("variant") {
+        return None;
+    }
+    match arg.get("tag").and_then(|t| t.as_str()) {
+        Some(t @ ("Later" | "LaterJson" | "Secret")) => Some(t),
+        _ => None,
+    }
+}
+
+/// The argument a key part reads: by parameter NAME (`var`, `body-field` with `param`, the record
+/// form) or by POSITION (`arg`, `body-field` with `arg`, the plan-overlay form of proposal 04).
+fn key_arg<'a>(part: &J, params: &[String], args: &'a [J], by_name: &str) -> Result<(String, &'a J)> {
+    if let Some(i) = part.get("arg").and_then(|i| i.as_u64()).or_else(|| part.get("index").and_then(|i| i.as_u64())) {
+        let i = i as usize;
+        let a = args.get(i).ok_or_else(|| anyhow!("world resource key reads argument {i}, but the step has {}", args.len()))?;
+        return Ok((format!("argument {i}"), a));
+    }
+    let name = part.get(by_name).and_then(|n| n.as_str()).unwrap_or("");
+    let pos = params
+        .iter()
+        .position(|p| p == name)
+        .ok_or_else(|| anyhow!("world resource key names `{name}`, not a parameter"))?;
+    let a = args.get(pos).ok_or_else(|| anyhow!("argument {pos} missing"))?;
+    Ok((format!("`{name}`"), a))
+}
+
+/// Instantiate a declared resource at a step's actual arguments: `var`/`arg` key parts substitute
+/// the argument, `lit` parts stand as themselves, `body-field` reads a top-level scalar of a JSON
+/// body argument. Errors (not verdicts): a key naming an unknown parameter, or reading a value
+/// known only at run time, is a malformed declaration, not a world question.
+pub(crate) fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
     let class = resource
         .get("class")
         .and_then(|c| c.as_str())
@@ -84,13 +116,12 @@ fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
     let mut key = Vec::new();
     for part in resource.get("key").and_then(|k| k.as_array()).cloned().unwrap_or_default() {
         match part.get("kind").and_then(|k| k.as_str()) {
-            Some("var") => {
-                let name = part.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let pos = params
-                    .iter()
-                    .position(|p| p == name)
-                    .ok_or_else(|| anyhow!("world resource key names `{name}`, not a parameter"))?;
-                key.push(args.get(pos).cloned().ok_or_else(|| anyhow!("argument {pos} missing"))?);
+            Some("var") | Some("arg") => {
+                let (what, a) = key_arg(&part, params, args, "name")?;
+                if let Some(tag) = run_time_tag(a) {
+                    return Err(anyhow!("key-not-literal: the resource key reads {what}, a {tag} value known only at run time"));
+                }
+                key.push(a.clone());
             }
             Some("lit") => {
                 key.push(part.get("value").cloned().ok_or_else(|| anyhow!("lit key part has no value"))?);
@@ -100,25 +131,28 @@ fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
             // top-level field of a JSON body parameter. Grounded from the step's LITERAL
             // argument — the checker parses the plan's own concrete data, never runtime values —
             // and anything that cannot ground (non-string arg, unparseable JSON, absent field,
-            // non-scalar field) is a malformed plan/declaration pair: an error, not a verdict.
+            // non-scalar field, a run-time placeholder) is a malformed plan/declaration pair: an
+            // error, not a verdict. A `LaterJson` template grounds from its literal fields.
             Some("body-field") => {
-                let pname = part.get("param").and_then(|n| n.as_str()).unwrap_or("");
                 let fname = part.get("field").and_then(|f| f.as_str()).unwrap_or("");
-                let pos = params
-                    .iter()
-                    .position(|p| p == pname)
-                    .ok_or_else(|| anyhow!("world resource key reads body field `{fname}` of `{pname}`, not a parameter"))?;
-                let arg = args.get(pos).ok_or_else(|| anyhow!("argument {pos} missing"))?;
-                let s = (arg.get("kind").and_then(|k| k.as_str()) == Some("string"))
-                    .then(|| arg.get("value").and_then(|v| v.as_str()))
-                    .flatten()
-                    .ok_or_else(|| anyhow!("`{pname}` is not a string argument — a body-field key needs a JSON body literal"))?;
-                let doc: J = serde_json::from_str(s)
-                    .map_err(|_| anyhow!("the plan's `{pname}` argument is not JSON — the body-field key `{fname}` cannot ground"))?;
+                let (pname, arg) = key_arg(&part, params, args, "param")?;
+                let text = match run_time_tag(arg) {
+                    Some("LaterJson") => arg.pointer("/payload/value").and_then(|v| v.as_str()),
+                    Some(tag) => return Err(anyhow!("key-not-literal: {pname} is a {tag} value — a body-field key needs a JSON body")),
+                    None => (arg.get("kind").and_then(|k| k.as_str()) == Some("string"))
+                        .then(|| arg.get("value").and_then(|v| v.as_str()))
+                        .flatten(),
+                }
+                .ok_or_else(|| anyhow!("{pname} is not a string argument — a body-field key needs a JSON body literal"))?;
+                let doc: J = serde_json::from_str(text)
+                    .map_err(|_| anyhow!("the plan's {pname} argument is not JSON — the body-field key `{fname}` cannot ground"))?;
                 let v = doc
                     .get(fname)
-                    .ok_or_else(|| anyhow!("the plan's `{pname}` argument carries no field `{fname}` — the resource this call is declared to affect is unnamed"))?;
+                    .ok_or_else(|| anyhow!("the plan's {pname} argument carries no field `{fname}` — the resource this call is declared to affect is unnamed"))?;
                 let encoded = match v {
+                    J::String(x) if x.contains("{{") => {
+                        return Err(anyhow!("key-not-literal: field `{fname}` of {pname} is a run-time placeholder ({x})"))
+                    }
                     J::String(x) => serde_json::json!({ "kind": "string", "value": x }),
                     J::Bool(x) => serde_json::json!({ "kind": "bool", "value": x }),
                     J::Number(n) if n.is_i64() => {
@@ -126,7 +160,7 @@ fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
                     }
                     _ => {
                         return Err(anyhow!(
-                            "field `{fname}` of `{pname}` is not a scalar — a resource key must be"
+                            "field `{fname}` of {pname} is not a scalar — a resource key must be"
                         ))
                     }
                 };
@@ -136,6 +170,105 @@ fn ground(resource: &J, params: &[String], args: &[J]) -> Result<Ground> {
         }
     }
     Ok(Ground { class, key })
+}
+
+/// The world-state vocabulary (spec/world-state.md): `exists`, `absent`, and — since the
+/// gcp-provisioning-poc's proposal 01 — `ready`, with one axiom: **`ready` implies `exists`**. A
+/// `ready` resource exists and is usable (a database RUNNABLE, a certificate ACTIVE).
+pub const STATES: [&str; 3] = ["exists", "absent", "ready"];
+
+fn known_state(s: &str, what: &str) -> Result<String> {
+    if STATES.contains(&s) {
+        Ok(s.to_string())
+    } else {
+        Err(anyhow!("{what}: unknown world state `{s}` (the vocabulary is exists | absent | ready)"))
+    }
+}
+
+/// Does a resource known to be `have` meet a requirement of `want`? Equal states do, and
+/// `ready` meets `exists` (the axiom). Nothing else: `exists` does NOT meet `ready` — existence
+/// says nothing about usability.
+pub fn satisfies(have: &str, want: &str) -> bool {
+    have == want || (have == "ready" && want == "exists")
+}
+
+/// A class's readiness declaration (proposal 01): which field of the probe's response body, at
+/// which path, carries which value when the resource is usable — a database's `state` equal to
+/// `RUNNABLE`. Declared per resource class by whoever binds the probe; never inferred.
+#[derive(Clone, Debug)]
+pub struct Readiness {
+    /// Path into the JSON response body: object keys, or array indices as decimal segments.
+    pub path: Vec<String>,
+    /// The scalar the field must equal: a JSON string compares by its text, a number or bool by
+    /// its JSON rendering.
+    pub equals: String,
+}
+
+impl Readiness {
+    /// Parse the CLI form `path.to.field=VALUE` (the class is split off by the caller).
+    pub fn parse(spec: &str) -> Result<Readiness> {
+        let (path, equals) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow!("a readiness declaration is `path.to.field=VALUE`, got `{spec}`"))?;
+        let path: Vec<String> = path.split('.').map(String::from).collect();
+        if path.iter().any(|p| p.is_empty()) {
+            return Err(anyhow!("readiness path `{}` has an empty segment", path.join(".")));
+        }
+        Ok(Readiness { path, equals: equals.to_string() })
+    }
+
+    /// Does this response body declare the resource ready? A body that is not JSON, or lacks the
+    /// field, or carries another value, is NOT ready — the read succeeded, so it is `exists`.
+    pub fn holds(&self, body: &str) -> bool {
+        let Ok(doc) = serde_json::from_str::<J>(body) else { return false };
+        let mut cur = &doc;
+        for seg in &self.path {
+            let next = match cur {
+                J::Object(m) => m.get(seg),
+                J::Array(xs) => seg.parse::<usize>().ok().and_then(|i| xs.get(i)),
+                _ => None,
+            };
+            match next {
+                Some(n) => cur = n,
+                None => return false,
+            }
+        }
+        match cur {
+            J::String(s) => *s == self.equals,
+            J::Number(_) | J::Bool(_) => cur.to_string() == self.equals,
+            _ => false,
+        }
+    }
+}
+
+/// Decide what one probe call observed. A probe returns either an int status (the v0.1 form) or
+/// the `http` builtin's `{status, body}` record. 2xx = `exists` — or `ready` when the class
+/// declares readiness and the body shows it; 404 = `absent`; anything else is not a world
+/// observation (`None`). Returns the status too, for report lines.
+pub fn observe(result: &J, readiness: Option<&Readiness>) -> Result<(i64, Option<&'static str>)> {
+    let (status, body) = match result.get("kind").and_then(|k| k.as_str()) {
+        Some("int") | Some("nat") => (result.get("value").and_then(|v| v.as_i64()), None),
+        Some("record") => {
+            let fields = result.get("fields").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+            let field = |n: &str| fields.iter().find(|f| f.get("name").and_then(|x| x.as_str()) == Some(n)).and_then(|f| f.get("value")).cloned();
+            let status = field("status").and_then(|v| v.get("value").and_then(|x| x.as_i64()));
+            let body = field("body").and_then(|v| v.get("value").and_then(|x| x.as_str()).map(String::from));
+            (status, body)
+        }
+        _ => (None, None),
+    };
+    let status = status.ok_or_else(|| {
+        anyhow!("a probe must return an int status or a {{status, body}} record, got {result}")
+    })?;
+    let observed = match status {
+        200..=299 => match (readiness, body.as_deref()) {
+            (Some(r), Some(b)) if r.holds(b) => Some("ready"),
+            _ => Some("exists"),
+        },
+        404 => Some("absent"),
+        _ => None,
+    };
+    Ok((status, observed))
 }
 
 /// The symbolic world: each ground resource's state plus WHERE that state came from (an
@@ -158,7 +291,7 @@ impl World {
     }
 }
 
-fn world_refinements(record: &J) -> Vec<J> {
+pub(crate) fn world_refinements(record: &J) -> Vec<J> {
     record
         .pointer("/signature/refinements")
         .and_then(|r| r.as_array())
@@ -173,8 +306,153 @@ fn world_refinements(record: &J) -> Vec<J> {
         .unwrap_or_default()
 }
 
-/// Check a plan — `{ "assume": [ {resource, state}… ], "steps": [ {target, args}… ] }` — against
-/// the records' declared world refinements. See the module doc for the semantics.
+/// One step's world contract, resolved: who it is (for report lines) and its grounded
+/// requires/ensures, in declaration order.
+struct StepContract {
+    name: String,
+    requires: Vec<(Ground, String)>,
+    ensures: Vec<(Ground, String)>,
+}
+
+fn split_refinements(
+    refs: &[J],
+    params: &[String],
+    args: &[J],
+    n: usize,
+    name: &str,
+    c: &mut StepContract,
+) -> Result<()> {
+    for r in refs {
+        let kind = r.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        if kind != "requires" && kind != "ensures" {
+            continue;
+        }
+        let g = ground(
+            r.get("resource").ok_or_else(|| anyhow!("step {n}: {kind} has no resource"))?,
+            params,
+            args,
+        )
+        .map_err(|e| anyhow!("step {n} ({name}): {e}"))?;
+        let state = known_state(r.get("state").and_then(|s| s.as_str()).unwrap_or(""), &format!("step {n}: {name} {kind}"))?;
+        if kind == "requires" {
+            c.requires.push((g, state));
+        } else {
+            c.ensures.push((g, state));
+        }
+    }
+    Ok(())
+}
+
+fn positive_int(step: &J, field: &str, n: usize) -> Result<i64> {
+    step.get(field)
+        .and_then(|v| v.as_i64())
+        .filter(|v| *v >= 1)
+        .ok_or_else(|| anyhow!("wait step {n}: `{field}` must be a positive integer"))
+}
+
+/// Resolve one plan step to its contract. An operation step's contract is its record's world
+/// refinements plus the step's own `refinements` overlay (proposal 04: refinements authored in a
+/// recipe and grounded at expansion). A wait step (proposal 03) is symbolically
+/// `requires (resource, exists)` then `ensures (resource, ready)` for `until: ready`, and just
+/// `ensures (resource, absent)` for `until: absent` (a delete may already have finished).
+fn step_contract(
+    step: &J,
+    n: usize,
+    records: &HashMap<String, J>,
+    bodies: &HashMap<String, J>,
+) -> Result<StepContract> {
+    let resolve = |target: &str, what: &str| -> Result<(String, Vec<String>, J)> {
+        let record = records
+            .get(target)
+            .ok_or_else(|| anyhow!("step {n}: {what}record {target} not in the commons view"))?;
+        let name = record.pointer("/name_hints/0").and_then(|s| s.as_str()).unwrap_or(target).to_string();
+        let body = record
+            .pointer("/body_hash")
+            .and_then(|b| b.as_str())
+            .and_then(|bh| bodies.get(bh))
+            .ok_or_else(|| anyhow!("step {n}: body of {name} not in the commons view"))?;
+        let params = lambda_params(body).ok_or_else(|| anyhow!("step {n}: body of {name} is not a lambda"))?;
+        Ok((name, params, record.clone()))
+    };
+
+    if step.get("kind").and_then(|k| k.as_str()) == Some("wait") {
+        let resource = step.get("resource").ok_or_else(|| anyhow!("wait step {n} has no resource"))?;
+        let g = ground(resource, &[], &[]).map_err(|e| anyhow!("wait step {n}: {e} (a wait names a ground resource)"))?;
+        let until = step.get("until").and_then(|u| u.as_str()).unwrap_or("");
+        if until != "ready" && until != "absent" {
+            return Err(anyhow!("wait step {n}: `until` must be ready or absent, got `{until}`"));
+        }
+        let probe = step.get("probe").ok_or_else(|| anyhow!("wait step {n} has no probe"))?;
+        let target = probe.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("wait step {n}: probe has no target"))?;
+        let (pname, params, _) = resolve(target, "probe ")?;
+        let pargs = probe.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        if params.len() != pargs.len() {
+            return Err(anyhow!("wait step {n}: probe {pname} takes {} argument(s), the step supplies {}", params.len(), pargs.len()));
+        }
+        if let Some(a) = pargs.iter().find(|a| run_time_tag(a).is_some()) {
+            return Err(anyhow!("wait step {n}: probe argument {a} is known only at run time — a wait's probe must be literal"));
+        }
+        if until == "ready" && step.get("ready_when").is_none() {
+            return Err(anyhow!("wait step {n}: a wait until ready needs `ready_when` (which field means usable)"));
+        }
+        let interval = positive_int(step, "interval_seconds", n)?;
+        let limit = positive_int(step, "limit_seconds", n)?;
+        let name = format!("wait({pname}, every {interval}s, at most {limit}s)");
+        let mut c = StepContract { name, requires: vec![], ensures: vec![] };
+        if until == "ready" {
+            c.requires.push((g.clone(), "exists".into()));
+        }
+        c.ensures.push((g, until.to_string()));
+        return Ok(c);
+    }
+
+    let target = step.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("step {n} has no target"))?;
+    let args: Vec<J> = step.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let (name, params, record) = resolve(target, "")?;
+    if params.len() != args.len() {
+        return Err(anyhow!("step {n}: {name} takes {} argument(s), the plan supplies {}", params.len(), args.len()));
+    }
+    let mut c = StepContract { name: name.clone(), requires: vec![], ensures: vec![] };
+    split_refinements(&world_refinements(&record), &params, &args, n, &name, &mut c)?;
+    let overlay = step.get("refinements").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    split_refinements(&overlay, &params, &args, n, &name, &mut c)?;
+    Ok(c)
+}
+
+/// The plan's waves: indices into `steps`, which must be the waves flattened in order. Absent,
+/// every step is its own wave — exactly the v0.1 sequential semantics.
+fn plan_waves(plan: &J, nsteps: usize) -> Result<Vec<Vec<usize>>> {
+    let Some(w) = plan.get("waves") else {
+        return Ok((0..nsteps).map(|i| vec![i]).collect());
+    };
+    let waves: Vec<Vec<usize>> = w
+        .as_array()
+        .ok_or_else(|| anyhow!("`waves` must be an array of arrays of step indices"))?
+        .iter()
+        .map(|wave| {
+            wave.as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| anyhow!("each wave must be a non-empty array of step indices"))?
+                .iter()
+                .map(|i| i.as_u64().map(|i| i as usize).ok_or_else(|| anyhow!("a wave entry must be a step index")))
+                .collect::<Result<Vec<usize>>>()
+        })
+        .collect::<Result<_>>()?;
+    let flat: Vec<usize> = waves.iter().flatten().copied().collect();
+    if flat != (0..nsteps).collect::<Vec<_>>() {
+        return Err(anyhow!("`waves` must be the steps' indices 0..{nsteps} in order, grouped (got {flat:?})"));
+    }
+    Ok(waves)
+}
+
+/// Check a plan — `{ "assume": [ {resource, state}… ], "steps": [ … ], "waves"?: [[…]…] }` —
+/// against the declared world refinements. See the module doc and spec/world-state.md.
+///
+/// With `waves`, steps in one wave may run CONCURRENTLY, so each is checked against the state at
+/// the START of its wave: a requirement met only by a same-wave step's ensures is a REJECTED
+/// ordering (concurrent steps cannot depend on each other), and two same-wave steps ensuring
+/// different states of one resource are REJECTED as a race. Without `waves` every step is its own
+/// wave, which is the sequential v0.1 check unchanged.
 pub fn check_plan(
     plan: &J,
     records: &HashMap<String, J>,
@@ -192,8 +470,8 @@ pub fn check_plan(
         let state = a
             .get("state")
             .and_then(|s| s.as_str())
-            .ok_or_else(|| anyhow!("assumption {i} has no state"))?
-            .to_string();
+            .ok_or_else(|| anyhow!("assumption {i} has no state"))?;
+        let state = known_state(state, &format!("assumption {i}"))?;
         lines.push(format!("assume       {} = {}", g.render(), state));
         world.set(g, state, "the plan's stated assumption".into());
     }
@@ -202,58 +480,92 @@ pub fn check_plan(
         .get("steps")
         .and_then(|s| s.as_array())
         .ok_or_else(|| anyhow!("plan must have a `steps` array"))?;
-    for (i, step) in steps.iter().enumerate() {
-        let n = i + 1;
-        let target = step
-            .get("target")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| anyhow!("step {n} has no target"))?;
-        let args: Vec<J> = step.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        let record = records
-            .get(target)
-            .ok_or_else(|| anyhow!("step {n}: record {target} not in the commons view"))?;
-        let name = record.pointer("/name_hints/0").and_then(|s| s.as_str()).unwrap_or(target);
-        let body = record
-            .pointer("/body_hash")
-            .and_then(|b| b.as_str())
-            .and_then(|bh| bodies.get(bh))
-            .ok_or_else(|| anyhow!("step {n}: body of {name} not in the commons view"))?;
-        let params = lambda_params(body).ok_or_else(|| anyhow!("step {n}: body of {name} is not a lambda"))?;
-        if params.len() != args.len() {
-            return Err(anyhow!("step {n}: {name} takes {} argument(s), the plan supplies {}", params.len(), args.len()));
-        }
+    let waves = plan_waves(plan, steps.len())?;
+    let waved = plan.get("waves").is_some();
 
-        let refs = world_refinements(record);
-        // All requires first (against the state BEFORE this step), then all ensures.
-        for r in refs.iter().filter(|r| r.get("kind").and_then(|k| k.as_str()) == Some("requires")) {
-            let g = ground(r.get("resource").ok_or_else(|| anyhow!("step {n}: requires has no resource"))?, &params, &args)?;
-            let want = r.get("state").and_then(|s| s.as_str()).unwrap_or("");
-            match world.get(&g) {
-                Some((have, origin)) if have == want => {
-                    lines.push(format!("step {n}       {name} requires {} = {want}  ✓ ({origin})", g.render()));
+    for (w, wave) in waves.iter().enumerate() {
+        if waved {
+            lines.push(format!("wave {w}       steps {}", wave.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        let contracts: Vec<(usize, StepContract)> = wave
+            .iter()
+            .map(|&i| step_contract(&steps[i], i + 1, records, bodies).map(|c| (i + 1, c)))
+            .collect::<Result<_>>()?;
+
+        // Requires: against the state at the start of the wave.
+        for (n, c) in &contracts {
+            let (n, name) = (*n, c.name.as_str());
+            for (g, want) in &c.requires {
+                let want = want.as_str();
+                match world.get(g) {
+                    Some((have, origin)) if satisfies(have, want) => {
+                        let via = if have == want { String::new() } else { format!(" — it is {have}, and {have} implies {want}") };
+                        lines.push(format!("step {n}       {name} requires {} = {want}  ✓ ({origin}){via}", g.render()));
+                        continue;
+                    }
+                    _ => {}
                 }
-                Some((have, origin)) => {
+                // Not met at the start of the wave. If a step IN THIS WAVE would meet it, the
+                // ordering is wrong: concurrent steps cannot depend on each other.
+                if let Some((m, other)) = contracts
+                    .iter()
+                    .find(|(m, oc)| *m != n && oc.ensures.iter().any(|(eg, es)| eg == g && satisfies(es, want)))
+                {
                     let msg = format!(
-                        "step {n}: {name} requires {} = {want}, but it is {have} ({origin})",
-                        g.render()
+                        "step {n}: {name} requires {} = {want}, which only step {m} ({}) in the same wave establishes — steps in one wave run concurrently and cannot depend on each other",
+                        g.render(),
+                        other.name
                     );
-                    lines.push(format!("step {n}       {name} requires {} = {want}  ✗ CONTRADICTED — it is {have} ({origin})", g.render()));
+                    lines.push(format!("step {n}       {name} requires {} = {want}  ✗ SAME-WAVE DEPENDENCY on step {m}", g.render()));
                     return Ok(PlanReport { lines, outcome: PlanOutcome::Rejected(msg) });
                 }
-                None => {
-                    let msg = format!(
-                        "step {n}: {name} requires {} = {want} — nothing establishes it (state the assumption or reorder the plan)",
-                        g.render()
-                    );
-                    lines.push(format!("step {n}       {name} requires {} = {want}  ? UNKNOWN", g.render()));
-                    unknowns.push(msg);
+                match world.get(g) {
+                    // Existence is established but readiness is not: not a contradiction (the
+                    // resource may well become usable), not a discharge either — unverifiable, so
+                    // the missing wait step is named instead of silently assumed (proposal 01).
+                    Some((have, origin)) if have == "exists" && want == "ready" => {
+                        let msg = format!(
+                            "step {n}: {name} requires {} = ready, but only exists is established ({origin}) — nothing establishes readiness (insert a wait step, or state the assumption)",
+                            g.render()
+                        );
+                        lines.push(format!("step {n}       {name} requires {} = ready  ? UNKNOWN — exists ({origin}), readiness not established", g.render()));
+                        unknowns.push(msg);
+                    }
+                    Some((have, origin)) => {
+                        let msg = format!("step {n}: {name} requires {} = {want}, but it is {have} ({origin})", g.render());
+                        lines.push(format!("step {n}       {name} requires {} = {want}  ✗ CONTRADICTED — it is {have} ({origin})", g.render()));
+                        return Ok(PlanReport { lines, outcome: PlanOutcome::Rejected(msg) });
+                    }
+                    None => {
+                        let msg = format!(
+                            "step {n}: {name} requires {} = {want} — nothing establishes it (state the assumption or reorder the plan)",
+                            g.render()
+                        );
+                        lines.push(format!("step {n}       {name} requires {} = {want}  ? UNKNOWN", g.render()));
+                        unknowns.push(msg);
+                    }
                 }
             }
         }
-        for r in refs.iter().filter(|r| r.get("kind").and_then(|k| k.as_str()) == Some("ensures")) {
-            let g = ground(r.get("resource").ok_or_else(|| anyhow!("step {n}: ensures has no resource"))?, &params, &args)?;
-            let state = r.get("state").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            lines.push(format!("step {n}       {name} ensures  {} = {state}", g.render()));
+
+        // Ensures: a race if two steps of the wave leave one resource in different states.
+        let mut after: Vec<(Ground, String, usize, String)> = Vec::new();
+        for (n, c) in &contracts {
+            for (g, state) in &c.ensures {
+                if let Some((_, s0, m, nm)) = after.iter().find(|(eg, s0, m, _)| eg == g && s0 != state && *m != *n) {
+                    let msg = format!(
+                        "step {n}: {} ensures {} = {state} while step {m} ({nm}) in the same wave ensures {s0} — concurrent steps race on one resource",
+                        c.name,
+                        g.render()
+                    );
+                    lines.push(format!("step {n}       {} ensures  {} = {state}  ✗ RACE with step {m}", c.name, g.render()));
+                    return Ok(PlanReport { lines, outcome: PlanOutcome::Rejected(msg) });
+                }
+                lines.push(format!("step {n}       {} ensures  {} = {state}", c.name, g.render()));
+                after.push((g.clone(), state.clone(), *n, c.name.clone()));
+            }
+        }
+        for (g, state, n, name) in after {
             world.set(g, state, format!("step {n} ({name})"));
         }
     }
@@ -284,14 +596,19 @@ pub struct ProbeReport {
 /// (`class -> fn_…`): its parameters are the class's key parts in order, and its observed
 /// status decides the state by the absent-name convention — 2xx = exists, 404 = absent,
 /// anything else inconclusive (an auth failure or a throttle is not a world observation).
-/// `exec` performs one read-only application (body, args) -> observed status; injecting it
-/// keeps the decision logic testable without a live service.
+/// A class with a `readiness` declaration (proposal 01) is observed `ready` when the 2xx body
+/// shows the declared field value, `exists` otherwise; a `ready` assumption about a class with no
+/// declaration cannot be confirmed (existence is observable, usability is not) and stays
+/// testimony. `exec` performs one read-only application (body, args) -> the probe's result value
+/// (an int status, or a `{status, body}` record); injecting it keeps the decision logic testable
+/// without a live service.
 pub fn probe_assumptions(
     plan: &J,
     records: &HashMap<String, J>,
     bodies: &HashMap<String, J>,
     probes: &HashMap<String, String>,
-    exec: &mut dyn FnMut(&J, &[J]) -> Result<i64>,
+    readiness: &HashMap<String, Readiness>,
+    exec: &mut dyn FnMut(&J, &[J]) -> Result<J>,
 ) -> Result<ProbeReport> {
     let mut lines = Vec::new();
     let mut refuted = Vec::new();
@@ -302,10 +619,11 @@ pub fn probe_assumptions(
         let resource = a.get("resource").ok_or_else(|| anyhow!("assumption {i} has no resource"))?;
         let g = ground(resource, &[], &[])
             .map_err(|e| anyhow!("assumption {i}: {e} (assumption keys must be literals)"))?;
-        let want = a
-            .get("state")
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| anyhow!("assumption {i} has no state"))?;
+        let want = known_state(
+            a.get("state").and_then(|s| s.as_str()).ok_or_else(|| anyhow!("assumption {i} has no state"))?,
+            &format!("assumption {i}"),
+        )?;
+        let want = want.as_str();
         let Some(target) = probes.get(&g.class) else {
             lines.push(format!(
                 "probe        {} = {want}  — no probe bound for class `{}`; the assumption stays testimony",
@@ -334,14 +652,21 @@ pub fn probe_assumptions(
                 g.key.len()
             ));
         }
-        let status = exec(body, &g.key)?;
-        let observed = match status {
-            200..=299 => Some("exists"),
-            404 => Some("absent"),
-            _ => None,
-        };
+        let declared = readiness.get(&g.class);
+        let result = exec(body, &g.key)?;
+        let (status, observed) = observe(&result, declared)?;
         match observed {
-            Some(o) if o == want => {
+            // Readiness is unobservable without a declaration: the read can show the resource
+            // exists, never that it is usable — the `ready` assumption stays testimony.
+            Some("exists") if want == "ready" && declared.is_none() => {
+                lines.push(format!(
+                    "probe        {} = ready  ? EXISTS ONLY ({name} answered {status}) — class `{}` declares no readiness, so usability is not observable; the assumption stays testimony",
+                    g.render(),
+                    g.class
+                ));
+                unconfirmed.push(format!("{} = ready (no readiness declared for `{}`)", g.render(), g.class));
+            }
+            Some(o) if satisfies(o, want) => {
                 lines.push(format!(
                     "probe        {} = {want}  ✓ OBSERVED ({name} answered {status}) — the assumption is confirmed",
                     g.render()
@@ -582,6 +907,10 @@ mod tests {
         assert!(check_plan(&p, &r, &b).is_err());
     }
 
+    fn st(n: i64) -> J {
+        json!({ "kind": "int", "value": n })
+    }
+
     fn probes_for(class: &str, target: &str) -> HashMap<String, String> {
         let mut m = HashMap::new();
         m.insert(class.to_string(), target.to_string());
@@ -593,9 +922,9 @@ mod tests {
         let (mut r, mut b) = (HashMap::new(), HashMap::new());
         let (_put, get, _del) = trio(&mut r, &mut b);
         let p = plan(vec![json!({ "resource": item(lit("w")), "state": "exists" })], vec![]);
-        let rep = probe_assumptions(&p, &r, &b, &probes_for("item", &get), &mut |_, args| {
+        let rep = probe_assumptions(&p, &r, &b, &probes_for("item", &get), &HashMap::new(), &mut |_, args| {
             assert_eq!(args.len(), 1, "probe args are the resource key, in order");
-            Ok(200)
+            Ok(st(200))
         })
         .unwrap();
         assert!(rep.refuted.is_empty() && rep.unconfirmed.is_empty(), "{:?}", rep.lines);
@@ -610,7 +939,7 @@ mod tests {
         let (_put, get, _del) = trio(&mut r, &mut b);
         let p = plan(vec![json!({ "resource": item(lit("w")), "state": "exists" })], vec![]);
         let rep =
-            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &mut |_, _| Ok(404)).unwrap();
+            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &HashMap::new(), &mut |_, _| Ok(st(404))).unwrap();
         assert_eq!(rep.refuted.len(), 1, "{:?}", rep.lines);
         assert!(rep.refuted[0].contains("assumed exists") && rep.refuted[0].contains("absent"));
     }
@@ -629,7 +958,7 @@ mod tests {
             vec![],
         );
         let rep =
-            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &mut |_, _| Ok(403)).unwrap();
+            probe_assumptions(&p, &r, &b, &probes_for("item", &get), &HashMap::new(), &mut |_, _| Ok(st(403))).unwrap();
         assert!(rep.refuted.is_empty());
         assert_eq!(rep.unconfirmed.len(), 2, "{:?}", rep.lines);
         assert!(rep.lines[0].contains("INCONCLUSIVE"));
@@ -647,7 +976,280 @@ mod tests {
                          "state": "exists" })],
             vec![],
         );
-        assert!(probe_assumptions(&p, &r, &b, &probes_for("pair", &get), &mut |_, _| Ok(200))
+        assert!(probe_assumptions(&p, &r, &b, &probes_for("pair", &get), &HashMap::new(), &mut |_, _| Ok(st(200)))
             .is_err());
+    }
+
+    // ---- proposal 01 (gcp-provisioning-poc): `ready`, with `ready` implies `exists` ----------
+
+    /// The worked example's shape: create ensures exists; a wait observes ready; a consumer
+    /// requires ready; a reader requires only exists.
+    fn ready_quartet(r: &mut HashMap<String, J>, b: &mut HashMap<String, J>) -> (String, String, String, String) {
+        let create = rec("sql_create", vec![ensures(item(var_x()), "exists")], r, b);
+        let await_ready = rec("await_ready", vec![requires(item(var_x()), "exists"), ensures(item(var_x()), "ready")], r, b);
+        let user = rec("user_insert", vec![requires(item(var_x()), "ready")], r, b);
+        let read = rec("sql_get", vec![requires(item(var_x()), "exists")], r, b);
+        (create, await_ready, user, read)
+    }
+
+    #[test]
+    fn ready_meets_exists_and_the_waited_plan_is_sound() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (create, await_ready, user, read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![], vec![(&create, "db"), (&await_ready, "db"), (&user, "db"), (&read, "db")]);
+        let rep = check_plan(&p, &r, &b).unwrap();
+        assert!(matches!(rep.outcome, PlanOutcome::Sound), "{:?}", rep.lines);
+        assert!(rep.lines.iter().any(|l| l.contains("ready implies exists")), "{:?}", rep.lines);
+    }
+
+    #[test]
+    fn exists_does_not_meet_ready_so_the_unwaited_plan_is_unverifiable() {
+        // The proposal's driver verdict: without the wait the plan is UNVERIFIABLE — not sound
+        // (the database may not be usable yet), not rejected (it may become usable).
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (create, _await, user, _read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![], vec![(&create, "db"), (&user, "db")]);
+        match check_plan(&p, &r, &b).unwrap().outcome {
+            PlanOutcome::Unverifiable(m) => assert!(m[0].contains("readiness"), "{m:?}"),
+            _ => panic!("exists must not discharge ready"),
+        }
+    }
+
+    #[test]
+    fn ready_and_absent_contradict_each_other() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_c, _a, user, _read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "absent" })], vec![(&user, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Rejected(_)));
+        let gone = rec("needs_gone", vec![requires(item(var_x()), "absent")], &mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![(&gone, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Rejected(_)));
+    }
+
+    #[test]
+    fn a_ready_assumption_discharges_both_ready_and_exists() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_c, _a, user, read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![(&user, "db"), (&read, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Sound));
+    }
+
+    #[test]
+    fn a_later_exists_overwrites_ready() {
+        // The world moves: a step that only ensures exists (an update that may restart the
+        // resource) leaves readiness unestablished again.
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (create, _a, user, _read) = ready_quartet(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![(&create, "db"), (&user, "db")]);
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Unverifiable(_)));
+    }
+
+    #[test]
+    fn an_unknown_state_is_an_error_not_a_verdict() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let odd = rec("odd", vec![requires(item(var_x()), "warm")], &mut r, &mut b);
+        assert!(check_plan(&plan(vec![], vec![(&odd, "w")]), &r, &b).is_err());
+        let (put, _, _) = trio(&mut r, &mut b);
+        let p = plan(vec![json!({ "resource": item(lit("w")), "state": "warm" })], vec![(&put, "w")]);
+        assert!(check_plan(&p, &r, &b).is_err());
+    }
+
+    fn http_result(status: i64, body: &str) -> J {
+        json!({ "kind": "record", "fields": [
+            { "name": "body", "value": s(body) },
+            { "name": "status", "value": { "kind": "int", "value": status } } ] })
+    }
+
+    fn runnable() -> HashMap<String, Readiness> {
+        let mut m = HashMap::new();
+        m.insert("item".to_string(), Readiness::parse("state=RUNNABLE").unwrap());
+        m
+    }
+
+    #[test]
+    fn readiness_holds_reads_the_declared_field() {
+        let r = Readiness::parse("status.conditions.0.ok=true").unwrap();
+        assert!(r.holds(r#"{"status":{"conditions":[{"ok":true}]}}"#));
+        assert!(!r.holds(r#"{"status":{"conditions":[{"ok":false}]}}"#));
+        assert!(!r.holds(r#"{"status":{}}"#));
+        assert!(!r.holds("not json"));
+        let n = Readiness::parse("replicas=3").unwrap();
+        assert!(n.holds(r#"{"replicas":3}"#));
+        assert!(Readiness::parse("noequals").is_err());
+        assert!(Readiness::parse("a..b=x").is_err());
+    }
+
+    #[test]
+    fn probe_observes_ready_from_the_declared_field() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_p, get, _d) = trio(&mut r, &mut b);
+        let ready = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![]);
+        let exists = plan(vec![json!({ "resource": item(lit("db")), "state": "exists" })], vec![]);
+        let probes = probes_for("item", &get);
+        // RUNNABLE: a ready assumption is confirmed, and so is an exists one (ready implies exists).
+        for p in [&ready, &exists] {
+            let rep = probe_assumptions(p, &r, &b, &probes, &runnable(), &mut |_, _| Ok(http_result(200, r#"{"state":"RUNNABLE"}"#))).unwrap();
+            assert!(rep.refuted.is_empty() && rep.unconfirmed.is_empty(), "{:?}", rep.lines);
+        }
+        // PENDING_CREATE: exists is confirmed; ready is REFUTED — the plan assumed a usable
+        // resource that is not usable now.
+        let pending = |_: &J, _: &[J]| Ok(http_result(200, r#"{"state":"PENDING_CREATE"}"#));
+        let rep = probe_assumptions(&exists, &r, &b, &probes, &runnable(), &mut { pending }).unwrap();
+        assert!(rep.refuted.is_empty() && rep.unconfirmed.is_empty(), "{:?}", rep.lines);
+        let rep = probe_assumptions(&ready, &r, &b, &probes, &runnable(), &mut { pending }).unwrap();
+        assert_eq!(rep.refuted.len(), 1, "{:?}", rep.lines);
+        // 404: a ready assumption is refuted outright.
+        let rep = probe_assumptions(&ready, &r, &b, &probes, &runnable(), &mut |_, _| Ok(http_result(404, ""))).unwrap();
+        assert_eq!(rep.refuted.len(), 1, "{:?}", rep.lines);
+    }
+
+    #[test]
+    fn a_ready_assumption_without_a_declaration_stays_testimony() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_p, get, _d) = trio(&mut r, &mut b);
+        let ready = plan(vec![json!({ "resource": item(lit("db")), "state": "ready" })], vec![]);
+        let rep = probe_assumptions(&ready, &r, &b, &probes_for("item", &get), &HashMap::new(),
+            &mut |_, _| Ok(http_result(200, r#"{"state":"RUNNABLE"}"#))).unwrap();
+        assert!(rep.refuted.is_empty(), "{:?}", rep.lines);
+        assert_eq!(rep.unconfirmed.len(), 1, "{:?}", rep.lines);
+        assert!(rep.lines[0].contains("declares no readiness"), "{:?}", rep.lines);
+    }
+
+    #[test]
+    fn a_probe_result_that_is_neither_status_nor_record_is_an_error() {
+        assert!(observe(&s("200"), None).is_err());
+        assert_eq!(observe(&st(204), None).unwrap(), (204, Some("exists")));
+        assert_eq!(observe(&st(503), None).unwrap(), (503, None));
+    }
+
+    // ---- proposals 02–04: overlays, wait steps, run-time arguments, waves --------------------
+
+    fn op(target: &str, args: Vec<J>, refs: Vec<J>) -> J {
+        json!({ "target": target, "args": args, "refinements": refs })
+    }
+    fn wait(class: &str, key: &str, until: &str, probe: &str) -> J {
+        json!({ "kind": "wait", "resource": { "class": class, "key": [lit(key)] }, "until": until,
+                "probe": { "target": probe, "args": [s(key)] },
+                "ready_when": { "path": ["state"], "equals": s("RUNNABLE") },
+                "interval_seconds": 1, "limit_seconds": 30 })
+    }
+    fn lres(class: &str, key: &str) -> J {
+        json!({ "class": class, "key": [lit(key)] })
+    }
+    fn later_json(t: &str) -> J {
+        json!({ "kind": "variant", "tag": "LaterJson", "payload": s(t) })
+    }
+
+    /// Operations with NO refinements of their own (the ingested case: 81 of 81) — every contract
+    /// comes from the plan's overlay.
+    fn bare(r: &mut HashMap<String, J>, b: &mut HashMap<String, J>) -> (String, String, String) {
+        (rec2("insert", vec![], r, b), rec("consume", vec![], r, b), rec("get", vec![], r, b))
+    }
+
+    #[test]
+    fn overlay_refinements_carry_the_contract_of_bare_operations() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (ins, consume, _get) = bare(&mut r, &mut b);
+        let p = json!({ "steps": [
+            op(&ins, vec![s("proj"), s(r#"{"name":"db"}"#)],
+               vec![ensures(json!({ "class": "db", "key": [{ "kind": "body-field", "arg": 1, "field": "name" }] }), "exists")]),
+            op(&consume, vec![s("db")], vec![requires(json!({ "class": "db", "key": [{ "kind": "arg", "index": 0 }] }), "exists")]),
+        ]});
+        let rep = check_plan(&p, &r, &b).unwrap();
+        assert!(matches!(rep.outcome, PlanOutcome::Sound), "{:?}", rep.lines);
+        // Without the overlay the same plan says nothing — sound only vacuously; with only the
+        // consumer's overlay it is unverifiable.
+        let p = json!({ "steps": [
+            op(&ins, vec![s("proj"), s(r#"{"name":"db"}"#)], vec![]),
+            op(&consume, vec![s("db")], vec![requires(lres("db", "db"), "exists")]),
+        ]});
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Unverifiable(_)));
+    }
+
+    #[test]
+    fn a_wait_step_establishes_ready_and_the_plan_is_sound() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (ins, consume, get) = bare(&mut r, &mut b);
+        let create = op(&ins, vec![s("proj"), s(r#"{"name":"db"}"#)], vec![ensures(lres("db", "db"), "exists")]);
+        let user = op(&consume, vec![s("db")], vec![requires(lres("db", "db"), "ready")]);
+        let p = json!({ "steps": [create.clone(), wait("db", "db", "ready", &get), user.clone()] });
+        let rep = check_plan(&p, &r, &b).unwrap();
+        assert!(matches!(rep.outcome, PlanOutcome::Sound), "{:?}", rep.lines);
+        // A wait on a resource nothing created: its own requires (exists) is unknown.
+        let p = json!({ "steps": [wait("db", "db", "ready", &get), user] });
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Unverifiable(_)));
+        // until: absent needs nothing first (the delete may be done already).
+        let p = json!({ "steps": [wait("db", "db", "absent", &get)] });
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Sound));
+    }
+
+    #[test]
+    fn malformed_wait_steps_are_errors() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (_ins, _consume, get) = bare(&mut r, &mut b);
+        let mut w = wait("db", "db", "ready", &get);
+        w.as_object_mut().unwrap().remove("ready_when");
+        assert!(check_plan(&json!({ "steps": [w] }), &r, &b).is_err(), "ready without ready_when");
+        let mut w = wait("db", "db", "ready", &get);
+        w["probe"]["args"] = json!([{ "kind": "variant", "tag": "Later", "payload": s("s1/x.y") }]);
+        assert!(check_plan(&json!({ "steps": [w] }), &r, &b).is_err(), "run-time probe argument");
+        let mut w = wait("db", "db", "warm", &get);
+        w["until"] = json!("warm");
+        assert!(check_plan(&json!({ "steps": [w] }), &r, &b).is_err(), "unknown until");
+        let mut w = wait("db", "db", "absent", &get);
+        w["limit_seconds"] = json!(0);
+        assert!(check_plan(&json!({ "steps": [w] }), &r, &b).is_err(), "zero limit");
+        let mut w = wait("db", "db", "absent", &get);
+        w["probe"]["args"] = json!([]);
+        assert!(check_plan(&json!({ "steps": [w] }), &r, &b).is_err(), "probe arity");
+    }
+
+    #[test]
+    fn keys_never_read_run_time_values() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (ins, consume, _get) = bare(&mut r, &mut b);
+        // A key over a Later argument is an error, not a verdict.
+        let p = json!({ "steps": [op(&consume, vec![json!({ "kind": "variant", "tag": "Later", "payload": s("s1/net.self-link") })],
+                                     vec![requires(json!({ "class": "db", "key": [{ "kind": "arg", "index": 0 }] }), "exists")])] });
+        assert!(check_plan(&p, &r, &b).is_err());
+        // A LaterJson template grounds from its literal fields …
+        let p = json!({ "steps": [op(&ins, vec![s("proj"), later_json(r#"{"name":"db","network":"{{s1/net.self-link}}"}"#)],
+                                     vec![ensures(json!({ "class": "db", "key": [{ "kind": "body-field", "arg": 1, "field": "name" }] }), "exists")])] });
+        assert!(matches!(check_plan(&p, &r, &b).unwrap().outcome, PlanOutcome::Sound));
+        // … never from a placeholder field.
+        let p = json!({ "steps": [op(&ins, vec![s("proj"), later_json(r#"{"name":"{{s1/x.y}}"}"#)],
+                                     vec![ensures(json!({ "class": "db", "key": [{ "kind": "body-field", "arg": 1, "field": "name" }] }), "exists")])] });
+        assert!(check_plan(&p, &r, &b).is_err());
+    }
+
+    #[test]
+    fn waves_check_each_step_against_the_start_of_its_wave() {
+        let (mut r, mut b) = (HashMap::new(), HashMap::new());
+        let (ins, consume, _get) = bare(&mut r, &mut b);
+        let create = op(&ins, vec![s("proj"), s(r#"{"name":"db"}"#)], vec![ensures(lres("db", "db"), "exists")]);
+        let other = op(&ins, vec![s("proj"), s(r#"{"name":"b"}"#)], vec![ensures(lres("bucket", "b"), "exists")]);
+        let reader = op(&consume, vec![s("db")], vec![requires(lres("db", "db"), "exists")]);
+        // create ‖ other, then reader: sound.
+        let p = json!({ "steps": [create.clone(), other.clone(), reader.clone()], "waves": [[0, 1], [2]] });
+        let rep = check_plan(&p, &r, &b).unwrap();
+        assert!(matches!(rep.outcome, PlanOutcome::Sound), "{:?}", rep.lines);
+        // create ‖ reader: the reader depends on a concurrent step — REJECTED, though the
+        // flattened sequence alone would have passed.
+        let p = json!({ "steps": [create.clone(), reader.clone()], "waves": [[0, 1]] });
+        match check_plan(&p, &r, &b).unwrap().outcome {
+            PlanOutcome::Rejected(m) => assert!(m.contains("same wave"), "{m}"),
+            _ => panic!("same-wave dependency must reject"),
+        }
+        assert!(matches!(check_plan(&json!({ "steps": [create.clone(), reader.clone()] }), &r, &b).unwrap().outcome, PlanOutcome::Sound));
+        // Two concurrent steps leaving one resource in different states race.
+        let delete = op(&consume, vec![s("db")], vec![ensures(lres("db", "db"), "absent")]);
+        let p = json!({ "steps": [create.clone(), delete], "waves": [[0, 1]] });
+        match check_plan(&p, &r, &b).unwrap().outcome {
+            PlanOutcome::Rejected(m) => assert!(m.contains("race"), "{m}"),
+            _ => panic!("a race must reject"),
+        }
+        // Waves that are not the steps in order are malformed.
+        assert!(check_plan(&json!({ "steps": [create.clone(), other.clone()], "waves": [[1], [0]] }), &r, &b).is_err());
+        assert!(check_plan(&json!({ "steps": [create, other], "waves": [[0]] }), &r, &b).is_err());
     }
 }

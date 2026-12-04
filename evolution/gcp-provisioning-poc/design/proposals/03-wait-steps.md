@@ -1,6 +1,11 @@
 # Proposal 03 — the wait obligation as a plan step
 
-- **Status:** proposed (design phase, 2026-11-12). Built at the start of phase 3 on the author's go.
+- **Status:** absorbed (2026-12-02). Proposed 2026-11-12; accepted on the author's go for phase 3 and built
+  the same day: the wait-step form in `spec/plan.schema.json` and `check-plan` (requires exists / ensures
+  ready, or just ensures absent; the probe must resolve, match arity and take literal arguments), and the
+  run-time poll in `nl-provision`'s kitchen (`wait-timeout` by name). `RetryAfter` pacing is not built: the
+  fake service does not send it, and `interval_seconds` became an optional field of a recipe's readiness
+  declaration instead.
 - **Module:** [`gcp-provisioning-poc`](../../README.md)
 - **Addresses:** deferred item 10, gap 3 (decision 34); charter R16; `spec/world-state.md` "Deliberately out
   of v0.1: mid-plan probing".

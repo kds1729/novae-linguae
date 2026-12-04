@@ -1,0 +1,470 @@
+{
+ "kind": "recipe",
+ "schema_version": "0.1.0",
+ "components": [],
+ "operations": [
+  {
+   "id": "net-insert",
+   "target": "fn_14ce3d9cf1339544da4bff20c3a1a018cd6417093144d90fd0b6beb1073f6049",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "input",
+       "name": "name"
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "network",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ],
+   "outputs": [
+    {
+     "name": "self-link",
+     "path": [
+      "selfLink"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "addr-insert",
+   "target": "fn_9978013e28c7a33001bd988b204b4d339d25b5c3d08b76884c807aeda6ba60e1",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "derive",
+       "from": "name",
+       "suffix": "-psa"
+      },
+      "network": {
+       "kind": "operation-output",
+       "operation": "net-insert",
+       "output": "self-link"
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "network",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "global-address",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ]
+  },
+  {
+   "id": "psa-connect",
+   "target": "fn_a0d32b25e0e92b7e4126fd1f0b98aa8b9a26b66641bb0701b8596ffcb34f5808",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "input",
+       "name": "name"
+      },
+      "network": {
+       "kind": "operation-output",
+       "operation": "net-insert",
+       "output": "self-link"
+      },
+      "reservedPeeringRange": {
+       "kind": "derive",
+       "from": "name",
+       "suffix": "-psa"
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "network",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "global-address",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-psa"
+       }
+      ]
+     },
+     "state": "exists"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "psa-connection",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ]
+  }
+ ],
+ "retire": [
+  {
+   "id": "psa-delete",
+   "target": "fn_2d3afcf9c2b423ce01d1d41dfd9567e9d48d06a8e2970bca8fd71e38bcd336d4",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "input",
+     "name": "name"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "psa-connection",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  },
+  {
+   "id": "addr-delete",
+   "target": "fn_d6f662a9c6f584d3c433ba9f80764fe150c29f397cd6d97a29df3d7743aa398d",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "derive",
+     "from": "name",
+     "suffix": "-psa"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "psa-connection",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "global-address",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-psa"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  },
+  {
+   "id": "net-delete",
+   "target": "fn_61052dfb012fd18ccf3dd89888da8864a22c3459a1783852119ccb05237749f8",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "input",
+     "name": "name"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "psa-connection",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    },
+    {
+     "kind": "requires",
+     "resource": {
+      "class": "global-address",
+      "key": [
+       {
+        "kind": "derive",
+        "from": "name",
+        "suffix": "-psa"
+       }
+      ]
+     },
+     "state": "absent"
+    },
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "network",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  }
+ ],
+ "readiness": [
+  {
+   "class": "network",
+   "probe": "fn_74e9fc277bcf527c2a374d8db8c28bb3ab2315baf8cf94dbc0e97f3c9a89da70",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "READY"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  },
+  {
+   "class": "global-address",
+   "probe": "fn_d125435be49cc7216b2200b29e7da716ec071ca9481ca029baeb949ce3955c7f",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "RESERVED"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  },
+  {
+   "class": "psa-connection",
+   "probe": "fn_bdc9f79eda855dfc65d8ad7e975b0af3115ac666b574eac5e1ca6949021810f7",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "ACTIVE"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  }
+ ],
+ "create_only": [
+  "private_service_access"
+ ],
+ "outputs": [
+  {
+   "name": "network",
+   "from": {
+    "kind": "record",
+    "fields": {
+     "name": {
+      "kind": "input",
+      "name": "name"
+     },
+     "self_link": {
+      "kind": "operation-output",
+      "operation": "net-insert",
+      "output": "self-link"
+     }
+    }
+   }
+  }
+ ],
+ "hash": "rcp_995566a57876f32f6049bb61e3c70a4592d861f84217cbb3c9af7f712cbf2eb4"
+}

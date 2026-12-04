@@ -355,6 +355,12 @@ enum Commands {
         /// stated as such.
         #[arg(long)]
         probe: Vec<String>,
+        /// Declare a probed class's READINESS (`class=path.to.field=VALUE`, repeatable): the
+        /// class's probe then returns the `http` builtin's `{status, body}` record, and a 2xx
+        /// whose JSON body carries VALUE at the path is observed `ready` (anything else 2xx is
+        /// `exists`). Without a declaration a `ready` assumption cannot be confirmed.
+        #[arg(long = "ready-when")]
+        ready_when: Vec<String>,
         /// Grant an effect for probe execution (e.g. `net.read@127.0.0.1`). Probes are
         /// observations — read-only by rule; grant only read effects.
         #[arg(long = "grant")]
@@ -1105,8 +1111,8 @@ fn real_main() -> ExitCode {
         }
         Commands::Typecheck { record, body } => (cmd_typecheck(&record, &body), false),
         Commands::CheckRefinement { record, body, solver, records } => (cmd_check_refinement(&record, &body, &solver, records.as_ref()), false),
-        Commands::CheckPlan { plan, records, node, probe, grants, secrets } => {
-            (cmd_check_plan(&plan, records.as_deref(), node.as_deref(), &probe, &grants, &secrets), false)
+        Commands::CheckPlan { plan, records, node, probe, ready_when, grants, secrets } => {
+            (cmd_check_plan(&plan, records.as_deref(), node.as_deref(), &probe, &ready_when, &grants, &secrets), false)
         }
         Commands::CheckTermination { record, body, records } => (cmd_check_termination(&record, &body, records.as_ref()), false),
         Commands::StageCertificate { certificate, solver } => (cmd_stage_certificate(&certificate, &solver), false),
@@ -1408,6 +1414,7 @@ fn cmd_check_plan(
     records_dir: Option<&Path>,
     node: Option<&str>,
     probe_flags: &[String],
+    ready_flags: &[String],
     grants: &[String],
     secrets: &[String],
 ) -> Result<()> {
@@ -1433,6 +1440,18 @@ fn cmd_check_plan(
             .ok_or_else(|| anyhow::anyhow!("--probe expects class=fn_…, got `{p}`"))?;
         probes.insert(class.to_string(), target.to_string());
     }
+    // Readiness declarations: `class=path.to.field=VALUE` (proposal 01). A declaration for a
+    // class with no probe would observe nothing — a malformed binding, refused up front.
+    let mut readiness: std::collections::HashMap<String, nl_validator::Readiness> = std::collections::HashMap::new();
+    for r in ready_flags {
+        let (class, spec) = r
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--ready-when expects class=path.to.field=VALUE, got `{r}`"))?;
+        if !probes.contains_key(class) {
+            return Err(anyhow::anyhow!("--ready-when {class}=…: no --probe is bound for class `{class}`"));
+        }
+        readiness.insert(class.to_string(), nl_validator::Readiness::parse(spec)?);
+    }
     let (records, bodies) = match (records_dir, node) {
         (Some(dir), None) => (nl_validator::build_record_map(dir)?, nl_validator::build_link_map(dir)?),
         (None, Some(url)) => {
@@ -1440,7 +1459,9 @@ fn cmd_check_plan(
             // probe targets — the records and their bodies are all the checker needs.
             let mut targets: Vec<String> = Vec::new();
             for s in plan.get("steps").and_then(|s| s.as_array()).cloned().unwrap_or_default() {
-                if let Some(t) = s.get("target").and_then(|t| t.as_str()) {
+                // An operation step's target, or a wait step's probe target (proposal 03).
+                let t = s.get("target").or_else(|| s.pointer("/probe/target")).and_then(|t| t.as_str());
+                if let Some(t) = t {
                     if !targets.iter().any(|x| x == t) {
                         targets.push(t.to_string());
                     }
@@ -1473,18 +1494,16 @@ fn cmd_check_plan(
         // same records view the plan was checked against, so composition evaluates exactly as
         // `run --records` / `--node` would.
         nl_validator::set_resolver(bodies.clone());
-        let mut exec = |body: &serde_json::Value, args: &[serde_json::Value]| -> Result<i64> {
+        // The probe's result goes back whole: an int status, or a `{status, body}` record whose
+        // body a readiness declaration reads (decided in plan::observe).
+        let mut exec = |body: &serde_json::Value, args: &[serde_json::Value]| -> Result<serde_json::Value> {
             nl_validator::set_effect_grants(grants.iter().cloned());
             nl_validator::set_effect_secrets(parsed.clone());
             let result = nl_validator::eval_body(body, args);
             nl_validator::clear_effects();
-            let result = result?;
             result
-                .get("value")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| anyhow::anyhow!("probe did not return an int status: {result}"))
         };
-        let pr = nl_validator::probe_assumptions(&plan, &records, &bodies, &probes, &mut exec);
+        let pr = nl_validator::probe_assumptions(&plan, &records, &bodies, &probes, &readiness, &mut exec);
         nl_validator::clear_resolver();
         let pr = pr?;
         for l in &pr.lines {

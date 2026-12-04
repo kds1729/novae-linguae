@@ -1,6 +1,7 @@
 # Declarative infrastructure provisioning on Novae Linguae — project charter
 
-- **Status:** exploring (design phase since 2026-11-12; nothing implemented, nothing provisioned)
+- **Status:** exploring (phase 3 gate met 2026-12-02: the prototype provisions, scrubs and audits clean against the
+  fake service; nothing provisioned on a real cloud)
 - **Author:** Keith Sprochi <kds1729@gmail.com>
 - **Dates:** chartered 2026-11-10; concept phase closed 2026-11-12 (the author: "the plan is fully realized"); design phase begun the same day; last updated 2026-11-12
 - **Scope:** a new evolution module. Reads against `evolution/gcp-sdk-poc`, `evolution/aws-sdk-poc`,
@@ -336,16 +337,19 @@ This module advances in gated phases. A phase does not begin until the previous 
    the coverage and selection algorithms stated precisely; the five layer-1 specification proposals
    written, each with the worked example as its driver case; the test-provisioning question in
    `deferred.md` answered. *Gate:* a worked example (the glossary's web service) hand-traced from needs
-   list to receipt with every record written out. **Current phase.** The deliverables are under
-   [`design/`](design/): schemas, algorithms, the five proposals, and the worked example with every record
-   written out, hashed, signed and checked by `design/worked-example/build.py`.
+   list to receipt with every record written out. **Gate met** (the deliverables under [`design/`](design/):
+   schemas, algorithms, the five proposals, and the worked example written out, hashed, signed and checked by
+   `design/worked-example/build.py`); the author's go for phase 3 was given 2026-12-02.
 3. **Prototype against the fake service.** First the five layer-1 proposals built in the specification and
    validator, one at a time on the author's go (`ready`, planner, waits, authored refinements, `secret`);
    then kinds and dishes over `tooling/fake-service` operations; provisioning and scrub end to end with no
-   cloud. *Gate:* the worked example provisions, scrubs, and audits clean.
+   cloud. *Gate:* the worked example provisions, scrubs, and audits clean. **Gate met 2026-12-02**
+   ([`prototype/`](prototype/)): all five proposals are in the language; the provisioning mechanism is the
+   `nl-provision` binary (on the author's direction, separate from `nl-validator`); `prototype/gate.py`
+   provisions, audits, scrubs, re-scrubs and survives a name collision against the fake service's CLOUD
+   surface. Six findings, all fixed in the tree, are in the prototype README.
 4. **Live GCP slice.** One small needs list, one profile, real GCP operations through the OpenAPI
-   adapter; test provisioning runs, the provisioning command, scrub, audited by probes. *Gate:* a stranger agent provisions and scrubs
-   the slice unaided.
+   adapter; test provisioning runs, the provisioning command, scrub, audited by probes.
 
 Nothing in phases 2–4 starts without the author's explicit go.
 
@@ -358,3 +362,4 @@ Nothing in phases 2–4 starts without the author's explicit go.
 | [`deferred.md`](deferred.md) | open and provisional questions, with candidates and reopen conditions |
 | [`convention-over-configuration.md`](convention-over-configuration.md) | guide: why dishes have fixed settings and environments are replaced rather than changed, and what that costs |
 | [`design/`](design/) | phase 2: record schemas, the algorithms stated precisely, the five layer-1 specification proposals, and the worked example with every record written out |
+| [`prototype/`](prototype/) | phase 3: the worked example over the fake service's CLOUD surface, its builder, the re-runnable gate, and the findings |

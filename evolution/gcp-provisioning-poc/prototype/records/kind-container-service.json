@@ -1,0 +1,36 @@
+{
+ "kind": "kind",
+ "schema_version": "0.1.0",
+ "name": "container-service",
+ "attributes": {
+  "kind": "record",
+  "fields": [
+   {
+    "name": "max_concurrency",
+    "type": {
+     "kind": "builtin",
+     "name": "nat"
+    }
+   },
+   {
+    "name": "min_instances",
+    "type": {
+     "kind": "builtin",
+     "name": "nat"
+    }
+   }
+  ]
+ },
+ "attribute_docs": [
+  {
+   "name": "max_concurrency",
+   "doc": "requests one instance serves at once"
+  },
+  {
+   "name": "min_instances",
+   "doc": "instances kept warm"
+  }
+ ],
+ "supersedes": null,
+ "hash": "kind_663884e76fe522c6dc6e8bfa85470cb561f297782607546ff6ce179acdc96e93"
+}

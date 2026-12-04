@@ -1,0 +1,165 @@
+{
+ "kind": "recipe",
+ "schema_version": "0.1.0",
+ "components": [],
+ "operations": [
+  {
+   "id": "bucket-insert",
+   "target": "fn_a25653a8e41c77d74f63c9911e1ff7669de1991f777b2fd05759987d6adfb8fb",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "json",
+     "fields": {
+      "name": {
+       "kind": "input",
+       "name": "name"
+      },
+      "location": {
+       "kind": "input",
+       "name": "region"
+      },
+      "versioning": {
+       "kind": "json",
+       "fields": {
+        "enabled": {
+         "kind": "lit",
+         "value": {
+          "kind": "bool",
+          "value": true
+         }
+        }
+       }
+      },
+      "iamConfiguration": {
+       "kind": "json",
+       "fields": {
+        "publicAccessPrevention": {
+         "kind": "lit",
+         "value": {
+          "kind": "string",
+          "value": "enforced"
+         }
+        }
+       }
+      }
+     }
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "bucket",
+      "key": [
+       {
+        "kind": "body-field",
+        "arg": 2,
+        "field": "name"
+       }
+      ]
+     },
+     "state": "exists"
+    }
+   ]
+  }
+ ],
+ "retire": [
+  {
+   "id": "bucket-delete",
+   "target": "fn_b6f61a974d4726028af1877d88c4c4075accb85d6b9003ce7f6cbf4bf20966df",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "input",
+     "name": "name"
+    }
+   ],
+   "refinements": [
+    {
+     "kind": "ensures",
+     "resource": {
+      "class": "bucket",
+      "key": [
+       {
+        "kind": "input",
+        "name": "name"
+       }
+      ]
+     },
+     "state": "absent"
+    }
+   ]
+  }
+ ],
+ "readiness": [
+  {
+   "class": "bucket",
+   "probe": "fn_3260bb91db5f86b0b4e76ac7721e2db5c5e3d954f16528da24fde6f9b57446b6",
+   "args": [
+    {
+     "kind": "lit",
+     "value": {
+      "kind": "string",
+      "value": "http://127.0.0.1:18878"
+     }
+    },
+    {
+     "kind": "input",
+     "name": "project"
+    },
+    {
+     "kind": "resource-key",
+     "index": 0
+    }
+   ],
+   "ready_when": {
+    "path": [
+     "state"
+    ],
+    "equals": {
+     "kind": "string",
+     "value": "READY"
+    }
+   },
+   "limit_seconds": 60,
+   "interval_seconds": 1
+  }
+ ],
+ "create_only": [],
+ "outputs": [
+  {
+   "name": "bucket",
+   "from": {
+    "kind": "record",
+    "fields": {
+     "name": {
+      "kind": "input",
+      "name": "name"
+     }
+    }
+   }
+  }
+ ],
+ "hash": "rcp_ea4343b02bbe7a599fffdc2ec030b19c403bb80d954001046db41b372b980589"
+}
