@@ -8,6 +8,12 @@
 //! fails as `wait-timeout` after its limit. The first failure stops the run: steps already in the
 //! failing wave finish on their own (they are independent by construction), no later wave starts.
 //!
+//! Idempotence (decided 2026-12-03): an operation step that carries a `precheck` probes each
+//! resource it would create before the call. All absent: the call runs. All present with every
+//! `match` setting equal: the step is skipped, done, and its outputs are read from the probe's
+//! answer at the same paths. Anything else stops the run by name (`config-mismatch`,
+//! `precheck-unobservable`); the kitchen never changes an existing resource.
+//!
 //! Secrets (proposal 05): a `Secret` argument or a `{{secret}}` placeholder becomes the symbolic
 //! `{{secret:<name>}}` the effect boundary substitutes only inside the live call — so the value
 //! never enters a record, a trace, an output or this report. One secret per serving (the label's
@@ -294,6 +300,10 @@ fn run_op(
 ) -> Result<(String, BTreeMap<String, J>)> {
     let target = step.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: no target"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
+    if let Some(found) = precheck(step, l, records, bodies, world)? {
+        let outs = read_outputs(step, l, &name, Some(&found.1), " (skipped: read from the probe)")?;
+        return Ok((format!("skipped — {} exists and matches", found.0), outs));
+    }
     let mut uses_secret = false;
     let args = step
         .get("args")
@@ -315,17 +325,90 @@ fn run_op(
     if !ok {
         return Err(anyhow!("step-failed: {l} ({name}) answered {shown}"));
     }
+    let outs = read_outputs(step, l, &name, doc.as_ref(), "")?;
+    Ok((format!("{name} answered {shown}"), outs))
+}
+
+/// A step's declared outputs, read from a JSON document (the call's response, or the probe's
+/// answer for a skipped step).
+fn read_outputs(step: &J, l: &str, name: &str, doc: Option<&J>, note: &str) -> Result<BTreeMap<String, J>> {
     let mut outs = BTreeMap::new();
     for o in step.get("outputs").and_then(|o| o.as_array()).cloned().unwrap_or_default() {
         let oname = o.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let path = o.get("path").and_then(|p| p.as_array()).cloned().unwrap_or_default();
-        let doc = doc.as_ref().ok_or_else(|| anyhow!("output-missing: {l} ({name}) declares output `{oname}` but returned no JSON body"))?;
+        let doc = doc.ok_or_else(|| anyhow!("output-missing: {l} ({name}) declares output `{oname}` but returned no JSON body{note}"))?;
         let v = walk(doc, &path)
             .and_then(json_scalar_value)
-            .ok_or_else(|| anyhow!("output-missing: {l} ({name}) response has no scalar at {}", J::Array(path.clone())))?;
+            .ok_or_else(|| anyhow!("output-missing: {l} ({name}) response has no scalar at {}{note}", J::Array(path.clone())))?;
         outs.insert(oname.to_string(), v);
     }
-    Ok((format!("{name} answered {shown}"), outs))
+    Ok(outs)
+}
+
+/// The resource of a pre-check, for report lines: `class(key, ...)`.
+fn render_resource(r: &J) -> String {
+    let class = r.get("class").and_then(|c| c.as_str()).unwrap_or("?");
+    let key: Vec<String> = r
+        .get("key")
+        .and_then(|k| k.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p.pointer("/value/value").map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_else(|| p.to_string()))
+        .collect();
+    format!("{class}({})", key.join(", "))
+}
+
+/// Probe what a create step would make. `None`: everything absent, run the call. `Some((what,
+/// answer))`: everything present and matching, skip the step (the first probe's JSON answer feeds
+/// its outputs). Anything else is a named failure.
+fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &mut World) -> Result<Option<(String, J)>> {
+    let checks = step.get("precheck").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+    if checks.is_empty() {
+        return Ok(None);
+    }
+    let (mut present, mut absent) = (Vec::new(), Vec::new());
+    let mut first_doc: Option<J> = None;
+    for c in &checks {
+        let what = render_resource(c.get("resource").unwrap_or(&J::Null));
+        let target = c.pointer("/probe/target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: a precheck has no probe"))?;
+        let (pname, pbody) = resolve_body(target, records, bodies)?;
+        let args: Vec<J> = c.pointer("/probe/args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        let result = (world.call)(pbody, &args, &[])?;
+        let (status, seen) = observe(&result, None)?;
+        match seen {
+            Some("absent") => absent.push(what),
+            Some(_) => {
+                let doc = decode_result(&result).2.unwrap_or(J::Null);
+                for m in c.get("match").and_then(|m| m.as_array()).cloned().unwrap_or_default() {
+                    let path = m.get("path").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+                    let want = m.get("equals").cloned().unwrap_or(J::Null);
+                    let got = walk(&doc, &path).cloned();
+                    if got.as_ref() != Some(&want) {
+                        return Err(anyhow!(
+                            "config-mismatch: {l} — {what} exists, but {} is {}, the dish specifies {want}; delete it to let the run create it",
+                            J::Array(path),
+                            got.map(|g| g.to_string()).unwrap_or_else(|| "absent".into())
+                        ));
+                    }
+                }
+                if first_doc.is_none() {
+                    first_doc = Some(doc);
+                }
+                present.push(what);
+            }
+            None => return Err(anyhow!("precheck-unobservable: {l} — {pname} answered {status} for {what}")),
+        }
+    }
+    match (present.is_empty(), absent.is_empty()) {
+        (true, _) => Ok(None),
+        (false, true) => Ok(Some((present.join(", "), first_doc.unwrap_or(J::Null)))),
+        (false, false) => Err(anyhow!(
+            "config-mismatch: {l} — {} exist(s) but {} do(es) not; the step makes them together",
+            present.join(", "),
+            absent.join(", ")
+        )),
+    }
 }
 
 fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &mut World) -> Result<(String, BTreeMap<String, J>)> {
@@ -539,6 +622,71 @@ mod tests {
         let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
         let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
         assert!(rep.first_failure().unwrap().detail.starts_with("output-missing"));
+    }
+
+    /// One create step with a pre-check on db(db): probe `get`, which must show tier = small.
+    fn precheck_plan(f: &Fixture) -> J {
+        json!({ "kind": "plan", "schema_version": "0.1.0", "assume": [],
+          "steps": [
+            { "label": "s1/create", "target": f.create, "args": [s("proj"), s(r#"{"name":"db","tier":"small"}"#)],
+              "refinements": [{ "kind": "ensures", "resource": res("db", "db"), "state": "exists" }],
+              "outputs": [{ "name": "link", "path": ["selfLink"] }],
+              "precheck": [{ "resource": res("db", "db"), "probe": { "target": f.get, "args": [s("db")] },
+                             "match": [{ "path": ["tier"], "equals": "small" }] }] } ],
+          "waves": [[0]] })
+    }
+
+    fn run_precheck(f: &Fixture, get_answer: J) -> (RunReport, Vec<String>) {
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![]));
+        let c2 = calls.clone();
+        let mut call = move |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            let w = which(body);
+            c2.borrow_mut().push(w.clone());
+            Ok(if w == "get" { get_answer.clone() } else { http(200, r#"{"selfLink":"https://x/new"}"#) })
+        };
+        let mut sleep = |_: u64| {};
+        let mut secret = || "x".to_string();
+        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
+        let rep = run_plan(&precheck_plan(f), &f.records, &f.bodies, false, &mut w).unwrap();
+        drop(w);
+        let c = calls.borrow().clone();
+        (rep, c)
+    }
+
+    #[test]
+    fn precheck_absent_creates() {
+        let f = fixture();
+        let (rep, calls) = run_precheck(&f, http(404, r#"{"error":"not found"}"#));
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(calls, vec!["get".to_string(), "create".into()]);
+        assert_eq!(rep.outputs["s1/create"]["link"], s("https://x/new"));
+    }
+
+    #[test]
+    fn precheck_present_and_matching_skips_and_reads_outputs_from_the_probe() {
+        let f = fixture();
+        let (rep, calls) = run_precheck(&f, http(200, r#"{"selfLink":"https://x/old","tier":"small","state":"RUNNABLE"}"#));
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(calls, vec!["get".to_string()], "no create call");
+        assert!(rep.steps[0].detail.starts_with("skipped"), "{}", rep.steps[0].detail);
+        assert_eq!(rep.outputs["s1/create"]["link"], s("https://x/old"));
+    }
+
+    #[test]
+    fn precheck_present_and_different_stops_by_name() {
+        let f = fixture();
+        let (rep, calls) = run_precheck(&f, http(200, r#"{"selfLink":"https://x/old","tier":"large"}"#));
+        let fail = rep.first_failure().unwrap();
+        assert_eq!(fail.label, "s1/create");
+        assert!(fail.detail.starts_with("config-mismatch") && fail.detail.contains("\"large\"") && fail.detail.contains("\"small\""), "{}", fail.detail);
+        assert_eq!(calls, vec!["get".to_string()], "never touches the existing resource");
+    }
+
+    #[test]
+    fn precheck_unobservable_stops_by_name() {
+        let f = fixture();
+        let (rep, _) = run_precheck(&f, http(403, r#"{"error":"forbidden"}"#));
+        assert!(rep.first_failure().unwrap().detail.starts_with("precheck-unobservable"));
     }
 
     #[test]

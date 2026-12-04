@@ -10,9 +10,12 @@ fresh work directory (receipts and plans are published there, never into records
   3. scrub                            -> SCRUBBED (dependents first, each delete observed)
   4. audit                            -> CLEAN
   5. scrub again                      -> SCRUBBED with nothing left to delete (idempotent, R20)
-  6. a foreign network takes the name -> provision STOPS at the collision, partial receipt
+  6. a foreign network takes the name -> provision STOPS: it exists with other settings (config-mismatch),
+                                         partial receipt
   7. scrub the partial receipt        -> removes only what the run made; the foreign network stands (R31)
   8. audit the partial receipt        -> CLEAN
+  9. provision, then provision again  -> the second run skips every existing, matching resource (idempotent)
+ 10. scrub and audit                  -> SCRUBBED, CLEAN
 
 Run:  python3 -I gate.py [--port 18878] [--workdir <dir>] [--nl-provision <binary>]
 Exit 0 when every expectation holds; the first miss is printed with the command's output.
@@ -90,13 +93,25 @@ try:
         p.unlink()
     expect(6, 'a foreign network takes the name', cloud('POST', 'networks', {"name": "webshop-g1-api-network", "owner": "someone-else"}) == 200, '')
     rc, out = nlp(*PROVISION)
-    expect(6, 'provision stops at the collision, by name', rc != 0 and 'answered 409' in out and 'partial receipt' in out, out)
+    expect(6, 'provision stops at the mismatch, by name', rc != 0 and 'config-mismatch: s1/net-insert' in out and 'partial receipt' in out, out)
     k = last_receipt('provisioning')
     rc, out = nlp('scrub', '--receipt', k)
     expect(7, 'scrub removes only what the run made', rc == 0 and 'leave     s1/net-delete' in out and 'SCRUBBED' in out, out)
     expect(7, 'the foreign network still stands', cloud('GET', 'networks/webshop-g1-api-network') == 200, '')
     rc, out = nlp('audit', '--receipt', k)
     expect(8, 'audit the partial receipt', rc == 0 and 'CLEAN' in out, out)
+
+    expect(9, 'the foreign network is removed', cloud('DELETE', 'networks/webshop-g1-api-network') in (200, 204), '')
+    rc, out = nlp(*PROVISION)
+    expect(9, 'provision', rc == 0 and 'PROVISIONED' in out, out)
+    rc, out = nlp(*PROVISION)
+    creates = sum(1 for l in out.splitlines() if l.startswith('done') and 'skipped' in l)
+    expect(9, 'provision again skips what exists and matches', rc == 0 and 'PROVISIONED' in out and creates >= 8 and 'answered 409' not in out, out)
+    k = last_receipt('provisioning')
+    rc, out = nlp('scrub', '--receipt', k)
+    expect(10, 'scrub the second run', rc == 0 and 'SCRUBBED' in out, out)
+    rc, out = nlp('audit', '--receipt', k)
+    expect(10, 'audit after scrub', rc == 0 and 'CLEAN' in out, out)
     print("GATE MET  the worked example provisions, scrubs, and audits clean")
 finally:
     svc.terminate()

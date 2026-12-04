@@ -24,6 +24,13 @@
       "name": {
        "kind": "input",
        "name": "name"
+      },
+      "routingMode": {
+       "kind": "lit",
+       "value": {
+        "kind": "string",
+        "value": "REGIONAL"
+       }
       }
      }
     }
@@ -377,7 +384,21 @@
     }
    },
    "limit_seconds": 60,
-   "interval_seconds": 1
+   "interval_seconds": 1,
+   "match": [
+    {
+     "path": [
+      "routingMode"
+     ],
+     "equals": {
+      "kind": "lit",
+      "value": {
+       "kind": "string",
+       "value": "REGIONAL"
+      }
+     }
+    }
+   ]
   },
   {
    "class": "global-address",
@@ -466,5 +487,5 @@
    }
   }
  ],
- "hash": "rcp_995566a57876f32f6049bb61e3c70a4592d861f84217cbb3c9af7f712cbf2eb4"
+ "hash": "rcp_fff8e4060bc92e4b894a8e955a2e95384400e35c94d00876abad6d71a0f53bed"
 }

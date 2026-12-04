@@ -6,7 +6,7 @@
  "servings": [
   {
    "id": "s1",
-   "dish": "dish_7aaf4d36ba39acc1203668dc636c5415298c19ebf7498f90c97466a2c0a99aa4"
+   "dish": "dish_7808dc3c1a68e945575a60acd6a6b4b5356c4988efe4103fe4b35b1772b8d93c"
   },
   {
    "id": "s2",
@@ -108,5 +108,5 @@
  ],
  "overrides": [],
  "cleanup_manifest": [],
- "hash": "plate_0b49c8e27374c73da4e67ef1f6421fe7fdf8b3ae91f4fad53e59d3698edc988f"
+ "hash": "plate_b4a8c14386af18c1d0f9a0e787566625cbae54f15fb8e6751593ed40edf05c07"
 }

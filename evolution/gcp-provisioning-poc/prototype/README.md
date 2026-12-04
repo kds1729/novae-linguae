@@ -34,11 +34,14 @@ python3 -I evolution/gcp-provisioning-poc/prototype/gate.py                # nee
 3. **scrub** → SCRUBBED: 12 waves, dependents first, every delete followed by a wait until absent.
 4. **audit** → CLEAN: every recorded resource answers 404.
 5. **scrub again** → nothing left to delete (R20: idempotent).
-6. a foreign network takes the instance's network name → **provision stops** at the 409, by name, with a
-   partial receipt (s1 failed, s2 failed, s3 provisioned, s4 not-started).
+6. a foreign network with other settings takes the instance's network name → **provision stops** by name
+   (`config-mismatch: s1/net-insert`, R13c) with a partial receipt.
 7. **scrub the partial receipt** → removes the secret and the bucket the run made, and **leaves the foreign
    network standing** (R31).
 8. **audit the partial receipt** → CLEAN.
+9. the foreign network removed, **provision**, then **provision again with the same instance** → the second
+   run skips every resource that exists with the dish's settings (R13c) and is PROVISIONED.
+10. **scrub** the second run's receipt → SCRUBBED; **audit** → CLEAN.
 
 The secret path is checked by the fake itself: the database user's create succeeds only if its password
 equals the payload of a version stored in the secret service and no `{{…}}` placeholder reached the wire.
@@ -72,6 +75,20 @@ Each is a fact the phase-2 design did not have. The fixes are in the tree.
 6. **A readiness declaration needs its own pace.** The recipe schema had only `limit_seconds`; the planner
    defaulted to a 15-second interval. `interval_seconds` is now an optional field.
 
+## Idempotent provisioning (2026-12-03)
+
+Added after the gate was first met (R13b amended, R13c, R31 amended); scenarios 6, 9 and 10 exercise it.
+
+| Where | What |
+|---|---|
+| `design/schemas/recipe.schema.json` | A readiness declaration may carry `match`: the settings (`path`, `equals`) an existing resource of the class must have to count as the dish's. Only settings the dish specifies. |
+| `spec/plan.schema.json`, `nl-provision` expansion | Each create step gets a `precheck` per resource it ensures `exists` whose class declares a probe: the probe with the resource's key, and the grounded `match` list. Not read by the checker. |
+| `tooling/validator/src/provision/kitchen.rs` | Before the call: all absent → the call runs; all present and matching → the step is skipped, its outputs read from the probe's answer; otherwise `config-mismatch` (or `precheck-unobservable`) stops the run by name. An existing resource is never changed. |
+| `prototype/build.py` | The network dish sets `routingMode` and its readiness declares `match` on it, so a foreign network under the instance's name is told apart from the dish's own. |
+
+A class with no `match` declaration skips any existing resource under the name unexamined; a class with no
+probe keeps the earlier behaviour (the create runs, and a collision stops the run).
+
 ## Not in the prototype
 
 These are layer-2 and layer-3 parts the phase-3 gate does not need. Each refuses by name where it would
@@ -81,7 +98,4 @@ apply, and none is silently assumed.
 - The menu, the selector, test provisioning and provisioning attestations: the plate is given, not
   selected; no attestation is written.
 - The policy layer (R24–R27): the only boundary is the operator's grants.
-- R13b's "an instance serves exactly one run" is not enforced: the gate reuses one instance across runs.
-  Enforcing it needs to find an earlier receipt for the instance, which sits against R31's "never search
-  receipts". This needs a decision before phase 4.
 - Receipts and plans are published by writing them into the records directory, not to a commons node.

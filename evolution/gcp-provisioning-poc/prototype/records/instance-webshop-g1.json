@@ -1,7 +1,7 @@
 {
  "kind": "instance",
  "schema_version": "0.1.0",
- "plate": "plate_0b49c8e27374c73da4e67ef1f6421fe7fdf8b3ae91f4fad53e59d3698edc988f",
+ "plate": "plate_b4a8c14386af18c1d0f9a0e787566625cbae54f15fb8e6751593ed40edf05c07",
  "lineage": "proto/webshop/production",
  "generation": 1,
  "servings": [
@@ -89,5 +89,5 @@
    ]
   }
  ],
- "hash": "inst_aedd4ddd68c4fdd883f315f340a2de23de407eeb3ea7dd2455b51d42a490ee26"
+ "hash": "inst_474bb9dd978539abdeccfefc63e6cca6adc2a607ca3ef4e4c08a9dc0767a49c3"
 }

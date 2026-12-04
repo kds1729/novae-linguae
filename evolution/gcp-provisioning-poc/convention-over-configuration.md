@@ -133,8 +133,10 @@ both are paid for.
 
 **Resource names need to differ per generation.** When the next version of production is provisioned beside the
 current one in the same cloud project and region, the two cannot share resource names, or the provider
-will refuse the second at the first name collision. Resource naming therefore includes the generation;
-the module's deferred-questions document carries this requirement under resource naming.
+will refuse the second at the first name collision. Resource naming therefore includes the generation
+wherever two generations must stand side by side; a name that must stay the same (an external host name)
+carries none, and that resource cannot be provisioned twice side by side. The module's deferred-questions
+document carries this requirement under resource naming.
 
 **The traffic switch sits above the environment.** The provisioning command does not switch traffic. The switch happens outside
 this system, in the name service or in a load balancer above both environments. If a load balancer is

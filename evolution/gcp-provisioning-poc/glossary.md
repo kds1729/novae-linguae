@@ -89,8 +89,10 @@ side on a plate, each meeting its own need. A dish has no adjustable settings; a
 [`convention-over-configuration.md`](convention-over-configuration.md)).
 
 **Generation.** A counter within a lineage: the n-th environment provisioned for that lineage. Every resource
-name in an instance includes the generation, so the next generation can stand beside the current one in the
-same project and region without a name collision (decision 29).
+name in an instance may include the generation, so the next generation can stand beside the current one in the
+same project and region without a name collision (decision 29). A name that must stay the same across
+generations (an external host name, a name other systems are granted access to) carries none; that resource
+cannot stand twice side by side (amended 2026-12-03).
 
 **Harness plate.** The plate a chef submits with a new dish for its test provisioning: the dish under test plus,
 for each of its input wires, an already-offered dish producing a compatible output. The chef decides what to
@@ -108,7 +110,8 @@ declares, a name-service zone where the dish asks for one); and per serving a li
 input of its dish, down through every component, with the recipe's fixed internal naming already applied.
 Every name the kitchen sends to the cloud is in this record; the provisioning command derives none and
 verifies each component name against its recipe. Written by the instance generator from the provisioning
-form; used for exactly one provisioning run (decision 29).
+form; used for one or more provisioning runs: a retry after a failed run and a rebuild after a complete scrub
+reuse it (decision 29, amended 2026-12-03).
 
 **Kitchen.** The executor. Runs a fully resolved, verified plan — never anything less — and writes the
 receipt. Eventual consistency is an explicit **wait obligation**: a plan step declared at plan time, "wait
@@ -253,8 +256,7 @@ fault from an environment fault.
 
 **Provisionable as of.** Whether a dish can still be provisioned is dated evidence, not a permanent property: a content
 address preserves a dish's description forever, not the cloud's willingness to accept it. Renewed by test
-provisioning runs; the cadence is policy. Where it runs, what it
-costs, and under what account: not yet decided.
+provisioning runs; the cadence is policy.
 
 **Wire.** A reference between needs ("this service needs that database"). In a needs list it names an
 abstract role. In a plate it is resolved to dish output → dish input, type-checked. Inside a dish the same

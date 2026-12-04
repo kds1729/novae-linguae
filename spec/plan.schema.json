@@ -193,6 +193,103 @@
                     }
                   }
                 }
+              },
+              "precheck": {
+                "type": "array",
+                "description": "Idempotent provisioning (gcp-provisioning-poc, decided 2026-12-03): before the call the executor probes each resource the step would create. All absent: the call runs. All present with every `match` equal: the step is skipped and its outputs are read from the probe's answer. Anything else stops the run by name. Not read by the checker.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "resource",
+                    "probe",
+                    "match"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "resource": {
+                      "type": "object",
+                      "required": [
+                        "class",
+                        "key"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "class": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]*$"
+                        },
+                        "key": {
+                          "type": "array",
+                          "description": "Ground literal key parts (`lit`).",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "probe": {
+                      "type": "object",
+                      "required": [
+                        "target",
+                        "args"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "target": {
+                          "type": "string",
+                          "pattern": "^fn_[0-9a-f]{64}$"
+                        },
+                        "args": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "match": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "path",
+                          "equals"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "path": {
+                            "type": "array",
+                            "items": {
+                              "type": [
+                                "string",
+                                "integer"
+                              ]
+                            }
+                          },
+                          "equals": {
+                            "description": "The JSON value the probe's answer must hold at `path`."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             },
             "description": "An operation step: apply `target` to `args`. Arguments are value expressions, or one of three run-time forms the checker treats as opaque (spec/world-state.md): the variant `Later` (payload: `<label>.<output>` of an earlier step), `LaterJson` (payload: a JSON body template with `{{<label>.<output>}}` and `{{secret}}` placeholders), `Secret` (a value generated inside the run)."
