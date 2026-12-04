@@ -750,7 +750,7 @@ def _observed_call_args(base_url, by_kind, int_params, observe):
     return args, None
 
 
-def _absent_delete_bindings(by_kind, observe):
+def _absent_delete_bindings(by_kind, observe, path):
     """--observe-arg bindings on an absent-name DELETE (--observe-absent-delete). Only the PARENT
     path parameters may be bound — the scope the absent name lives in (a project, a location) —
     so the observation records what the service answers for an absent resource in a real scope,
@@ -759,7 +759,11 @@ def _absent_delete_bindings(by_kind, observe):
     absent name: binding it would aim a DELETE at a named resource. Required query and header
     parameters may be bound too (e.g. a quota-project header the service demands). Returns
     "consumed" or the refusal reason."""
-    names = [p["name"] for p in by_kind["path"]]
+    # Template order, not declaration order: Kubernetes declares `name` before `namespace` for
+    # /namespaces/{namespace}/serviceaccounts/{name}, and the resource's own name is the LAST
+    # placeholder in the path.
+    names = sorted((p["name"] for p in by_kind["path"]),
+                   key=lambda n: path.find("{" + n + "}"))
     others = {p["name"] for kind in ("query", "header") for p in by_kind[kind]}
     unknown = sorted(set(observe) - set(names) - others)
     if unknown:
@@ -979,7 +983,7 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
         # absent-name DELETE, which may bind its PARENT path parameters (see
         # _absent_delete_bindings): the observation stays effect-free.
         if verb == "DELETE" and observe_absent_delete:
-            observe_status = _absent_delete_bindings(by_kind, observe)
+            observe_status = _absent_delete_bindings(by_kind, observe, path)
         elif verb != "GET":
             observe_status = ("observation-sourced examples are read-only — a live "
                               f"`{verb}` during ingestion would "
