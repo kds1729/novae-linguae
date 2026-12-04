@@ -1,9 +1,9 @@
 # Declarative infrastructure provisioning on Novae Linguae — project charter
 
 - **Status:** exploring (phase 3 gate met 2026-12-02: the prototype provisions, scrubs and audits clean against the
-  fake service; nothing provisioned on a real cloud)
+  fake service; phase 4 under way from 2026-12-03: 4,508 signed GCP function records on the commons node Arca)
 - **Author:** Keith Sprochi <kds1729@gmail.com>
-- **Dates:** chartered 2026-11-10; concept phase closed 2026-11-12 (the author: "the plan is fully realized"); design phase begun the same day; last updated 2026-11-12
+- **Dates:** chartered 2026-11-10; concept phase closed 2026-11-12 (the author: "the plan is fully realized"); design phase begun the same day; last updated 2026-12-03
 - **Scope:** a new evolution module. Reads against `evolution/gcp-sdk-poc`, `evolution/aws-sdk-poc`,
   `evolution/aws-ecosystem-poc` (certified operations, `check-plan`, world-state refinements, probes),
   `spec/world-state.md`, `spec/trust-model.md`, `spec/commons.md`, and the composite-record machinery
@@ -355,8 +355,11 @@ This module advances in gated phases. A phase does not begin until the previous 
    `nl-provision` binary (on the author's direction, separate from `nl-validator`); `prototype/gate.py`
    provisions, audits, scrubs, re-scrubs and survives a name collision against the fake service's CLOUD
    surface. Six findings, all fixed in the tree, are in the prototype README.
-4. **Live GCP slice.** One small needs list, one profile, real GCP operations through the OpenAPI
-   adapter; test provisioning runs, the provisioning command, scrub, audited by probes.
+4. **A GCP inventory in the commons.** The purpose of this phase: a realistic inventory of GCP operations that
+   many agents can use. Real GCP operations go through the OpenAPI adapter, each a certified function record
+   with a worked example backed by the trace of a real call, published to the commons and signed; agents then
+   provision from them with the provisioning command, scrub and audit. Under way from 2026-12-03: 4,508 records
+   on Arca.
 
 Nothing in phases 2–4 starts without the author's explicit go.
 
