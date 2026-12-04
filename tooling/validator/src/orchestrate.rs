@@ -69,7 +69,8 @@ impl StageArg {
             return Some(StageArg::Prev);
         }
         let k: usize = s.strip_prefix('_')?.parse().ok()?;
-        (k >= 1).then_some(StageArg::Component(k - 1))
+        // `then_some` would evaluate `k - 1` eagerly and overflow on `_0`; components are 1-based.
+        k.checked_sub(1).map(StageArg::Component)
     }
 
     pub fn is_placeholder(&self) -> bool {
