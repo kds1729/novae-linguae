@@ -665,7 +665,7 @@ mod tests {
         // On a CLI-sized stack: the recursion is as deep as `n`, and a wide `n` reaches the depth
         // bound (100,000) long before a test thread's 2 MiB stack would allow.
         let out = std::thread::Builder::new()
-            .stack_size(2 << 30)
+            .stack_size(crate::interp::EVAL_STACK_BYTES)
             .spawn(move || {
                 let self_fn = self_fn_from_body(&pascal);
                 let nats: BTreeSet<usize> = [0, 1].into();

@@ -1053,7 +1053,7 @@ fn parse_oauth(raw: &[String]) -> Result<Vec<(String, nl_validator::OAuthConfig)
 /// sized for `interp::MAX_APPLY_DEPTH`, so that bound — a stated refusal — is what a deep
 /// recursion meets, never a stack overflow. The reservation is virtual; only touched pages cost.
 fn main() -> ExitCode {
-    const STACK_BYTES: usize = 2 << 30;
+    const STACK_BYTES: usize = nl_validator::interp::EVAL_STACK_BYTES;
     match std::thread::Builder::new().name("nl-validator".into()).stack_size(STACK_BYTES).spawn(real_main) {
         Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
         Err(_) => real_main(),

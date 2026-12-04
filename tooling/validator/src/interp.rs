@@ -1189,6 +1189,15 @@ fn match_pattern(pat: &J, v: &Val) -> Result<Option<Env>> {
 /// 56,000-step depth aborted the binary). `main` runs on a thread whose stack is sized for it.
 pub const MAX_APPLY_DEPTH: usize = 100_000;
 
+/// The stack reserved for a thread that evaluates up to `MAX_APPLY_DEPTH` (the CLI's `main`, and
+/// tests that reach the bound). Measured: a release build fits the bound in 2 GiB; a debug build's
+/// frames are larger and need about 3.4 GiB, so debug reserves 8 GiB. The reservation is virtual:
+/// only touched pages cost.
+#[cfg(not(debug_assertions))]
+pub const EVAL_STACK_BYTES: usize = 2 << 30;
+#[cfg(debug_assertions)]
+pub const EVAL_STACK_BYTES: usize = 8 << 30;
+
 thread_local! {
     static APPLY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// An EVALUATION BUDGET in closure applications, when a caller sets one (`set_eval_fuel`):
