@@ -349,8 +349,7 @@ This module advances in gated phases. A phase does not begin until the previous 
    provisions, audits, scrubs, re-scrubs and survives a name collision against the fake service's CLOUD
    surface. Six findings, all fixed in the tree, are in the prototype README.
 4. **Live GCP slice.** One small needs list, one profile, real GCP operations through the OpenAPI
-   adapter; test provisioning runs, the provisioning command, scrub, audited by probes. *Gate:* a stranger agent provisions and scrubs
-   the slice unaided.
+   adapter; test provisioning runs, the provisioning command, scrub, audited by probes.
 
 Nothing in phases 2–4 starts without the author's explicit go.
 
