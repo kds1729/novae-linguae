@@ -52,7 +52,15 @@
             "properties": { "path": { "type": "array", "items": { "type": ["string", "integer"] } }, "equals": { "$ref": "common.schema.json#/$defs/value_expression" } },
             "description": "Which value of which field of the probe's result means `ready` (a database `state` equal to `RUNNABLE`)."
           },
-          "interval_seconds": { "type": "integer", "minimum": 1, "description": "How often the wait polls the probe (default 15; added in phase 3, so a fast stand-in cloud does not wait at a real cloud's pace)." }, "limit_seconds": { "type": "integer", "minimum": 1, "description": "The wait obligation's time limit; a wait step that exceeds it is a named failure (decision 34)." }
+          "interval_seconds": { "type": "integer", "minimum": 1, "description": "How often the wait polls the probe (default 15; added in phase 3, so a fast stand-in cloud does not wait at a real cloud's pace)." }, "limit_seconds": { "type": "integer", "minimum": 1, "description": "The wait obligation's time limit; a wait step that exceeds it is a named failure (decision 34)." },
+          "match": {
+            "type": "array",
+            "items": {
+              "type": "object", "required": ["path", "equals"], "additionalProperties": false,
+              "properties": { "path": { "type": "array", "items": { "type": ["string", "integer"] }, "minItems": 1 }, "equals": { "$ref": "#/$defs/binding" } }
+            },
+            "description": "The settings an existing resource of this class must have to count as this dish's (idempotent provisioning): before a create, the probe's answer must hold each `equals` (grounded at plan time) at its `path`, or the run stops by name. Only the settings the dish specifies; server-assigned and default values are not compared. Absent: an existing resource is skipped unexamined."
+          }
         }
       },
       "description": "How readiness is observed per resource class (design/proposals/01-ready-state.md). The planner turns a `ready` requirement no step ensures into a wait step over this probe (design/proposals/03-wait-steps.md)."

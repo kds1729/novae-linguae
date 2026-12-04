@@ -80,10 +80,12 @@ placement a provisioning run will use, written before the run for one generation
 lineage; the provisioning command derives no name. The record's shape is mechanism; the rules that fill it
 (naming convention, project allocation, region defaults, whether a production profile implies a dedicated
 project) are policy with organization content. The generator learns the last generation from the lineage's
-latest receipt. An instance is used for exactly one provisioning run. The per-generation naming requirement
+latest receipt. An instance may be used again: a retry after a failed run and a rebuild after a complete scrub
+reuse it (amended 2026-12-03, with idempotent provisioning, R13c). The per-generation naming requirement
 of 2026-11-12 (the next production stands beside the current one without a name collision; see
 [`convention-over-configuration.md`](convention-over-configuration.md), section 3.3) is met by including the
-generation in every name. Recorded in the charter as requirements R3, R13, R13a and R13b and in the glossary
+generation in the names that must stand side by side; a name that must stay the same across generations
+carries none (amended 2026-12-03). Recorded in the charter as requirements R3, R13, R13a and R13b and in the glossary
 under **Instance**, **Instance generator**, **Lineage** and **Generation**. The organization's naming rules
 themselves are layer 5 and stay outside this module.
 

@@ -499,10 +499,54 @@ impl<'a> Expander<'a> {
                 if let Some(i) = r.get("interval_seconds") {
                     d["interval_seconds"] = i.clone();
                 }
+                // The settings an existing resource must have to count as this dish's (decided
+                // 2026-12-03): each `equals` grounds to a literal at plan time.
+                let matches = arr(r, "match")
+                    .iter()
+                    .map(|m| {
+                        let v = self.ground(sid, m.get("equals").unwrap_or(&J::Null))?.ok_or_else(|| {
+                            anyhow!("match-not-literal({sid}): a `match` of class `{}` reads a value known only at kitchen time", st(r, "class"))
+                        })?;
+                        Ok(json!({ "path": m["path"], "equals": plain(&v)? }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if !matches.is_empty() {
+                    d["match"] = J::Array(matches);
+                }
                 Ok(d)
             })
             .collect()
     }
+}
+
+/// The pre-check of a create step (decided 2026-12-03: provisioning is idempotent): for each
+/// resource the step ensures `exists` whose class declares a probe, the probe with the resource's
+/// key substituted and the settings it must match. The kitchen probes before the call: absent,
+/// it creates; present and matching, it skips the step; present and different, it stops by name.
+fn prechecks(step: &J, decls: &[J], sid: &str) -> Result<Vec<J>> {
+    let args = arr(step, "args");
+    let mut out = Vec::new();
+    for r in arr(step, "refinements").iter().filter(|r| st(r, "kind") == "ensures" && st(r, "state") == "exists") {
+        let g = ground(r.get("resource").unwrap_or(&J::Null), &[], &args)?;
+        let Some(decl) = decl_for(decls, &g.class, Some(sid)) else { continue };
+        let probe_args = arr(decl, "args")
+            .iter()
+            .map(|a| {
+                if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
+                    let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    g.key.get(i).cloned().ok_or_else(|| anyhow!("readiness of `{}` reads key part {i}, but {} has {}", g.class, g.render(), g.key.len()))
+                } else {
+                    Ok(a.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.push(json!({
+            "resource": { "class": g.class, "key": g.key.iter().map(|v| json!({ "kind": "lit", "value": v })).collect::<Vec<_>>() },
+            "probe": { "target": decl["probe"], "args": probe_args },
+            "match": decl.get("match").cloned().unwrap_or(json!([])),
+        }));
+    }
+    Ok(out)
 }
 
 fn expander<'a>(servs: &'a [Serving], plate: &J, source: Source<'a>) -> Result<Expander<'a>> {
@@ -665,10 +709,17 @@ pub fn provision(lib: &Library, needs_addr: &str, plate_addr: &str, inst_addr: &
     let mut steps = Vec::new();
     let mut decls = Vec::new();
     for s in &servs {
-        for op in arr(&s.recipe, "operations") {
-            steps.push(ex.step(&s.id, &op)?);
-        }
         decls.extend(ex.readiness(&s.id)?);
+    }
+    for s in &servs {
+        for op in arr(&s.recipe, "operations") {
+            let mut step = ex.step(&s.id, &op)?;
+            let pc = prechecks(&step, &decls, &s.id)?;
+            if !pc.is_empty() {
+                step["precheck"] = J::Array(pc);
+            }
+            steps.push(step);
+        }
     }
     let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges: vec![], wait_absent: false })?;
     for l in planned.lines.iter().filter(|l| l.starts_with("wave") || l.starts_with("wait") || l.starts_with("assume")) {

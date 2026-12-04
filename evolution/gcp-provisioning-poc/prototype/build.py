@@ -210,9 +210,12 @@ def step(id_, op, args, refs, outputs=None):
     s = {"id": id_, "target": OPS[op], "args": args, "refinements": refs}
     if outputs: s["outputs"] = [{"name": n, "path": p} for n, p in outputs]
     return s
-def ready(cls, op, args, path, equals, limit=60):
-    return {"class": cls, "probe": OPS[op], "args": [BASE, b_in('project')] + args, "ready_when": {"path": path, "equals": S(equals)},
-            "limit_seconds": limit, "interval_seconds": 1}
+def ready(cls, op, args, path, equals, limit=60, match=None):
+    r = {"class": cls, "probe": OPS[op], "args": [BASE, b_in('project')] + args, "ready_when": {"path": path, "equals": S(equals)},
+         "limit_seconds": limit, "interval_seconds": 1}
+    if match:  # idempotent provisioning: the settings an existing resource must have to be skipped
+        r["match"] = [{"path": p, "equals": b} for p, b in match]
+    return r
 P = [BASE, b_in('project')]
 
 DISHES = {}
@@ -228,7 +231,7 @@ PROJECT = {"name": "project", "placement": "project"}
 emit_dish('vpc-psa', 'network', REC(private_service_access=B(True), subnets=N(0), nat=B(False)), ['name'], [PROJECT], [],
     [('network', TREF('network-ref'))], dict(
     operations=[
-        step('net-insert', 'networks_insert', P + [b_json(name=b_in('name'))], [ENS('network', [k_body()])], [('self-link', ['selfLink'])]),
+        step('net-insert', 'networks_insert', P + [b_json(name=b_in('name'), routingMode=b_lit(S('REGIONAL')))], [ENS('network', [k_body()])], [('self-link', ['selfLink'])]),
         step('addr-insert', 'addresses_insert', P + [b_json(name=b_der('-psa'), network=b_out('net-insert', 'self-link'))],
              [REQ('network', [b_in('name')]), ENS('global-address', [k_body()])]),
         step('psa-connect', 'connections_insert', P + [b_json(name=b_in('name'), network=b_out('net-insert', 'self-link'), reservedPeeringRange=b_der('-psa'))],
@@ -240,7 +243,7 @@ emit_dish('vpc-psa', 'network', REC(private_service_access=B(True), subnets=N(0)
         step('net-delete', 'networks_delete', P + [b_in('name')],
              [REQ('psa-connection', [b_in('name')], 'absent'), REQ('global-address', [b_der('-psa')], 'absent'), ENS('network', [b_in('name')], 'absent')]),
     ],
-    readiness=[ready('network', 'networks_get', [RK(0)], ['state'], 'READY'),
+    readiness=[ready('network', 'networks_get', [RK(0)], ['state'], 'READY', match=[(['routingMode'], b_lit(S('REGIONAL')))]),
                ready('global-address', 'addresses_get', [RK(0)], ['state'], 'RESERVED'),
                ready('psa-connection', 'connections_get', [RK(0)], ['state'], 'ACTIVE')],
     create_only=['private_service_access'],

@@ -191,7 +191,15 @@ discussion decision it rests on where one exists.
   derivation in its recipe.
 - **R13b.** The rules that generate an instance (naming convention, project allocation, region defaults)
   shall be policy; the record shape shall be mechanism. The generator shall learn a lineage's last
-  generation from the lineage's latest receipt. An instance shall serve exactly one provisioning run.
+  generation from the lineage's latest receipt. An instance may serve more than one provisioning run: a retry
+  after a failed run, and a rebuild after a complete scrub, use the same instance (amended 2026-12-03).
+- **R13c.** Provisioning shall be idempotent (2026-12-03). Before each step that creates a resource whose class
+  declares a probe, the kitchen shall observe that resource by its name from the instance: absent, the step
+  runs; present with every setting in the class's `match` declaration equal, the step is skipped and its
+  outputs are read from the observation; present with a different setting, the run stops and names the
+  resource and the setting. Only the settings the dish specifies are compared, never server-assigned or
+  default values. The kitchen shall never change an existing resource: it is deleted and the run repeated. A
+  skipped resource is recorded in the receipt like a created one.
 - **R14.** Coverage shall be mechanical: for each need, the conjunction of the need's predicate and the
   profile's predicate for that kind, evaluated on the provides of the dish of the need's serving; every wire
   bound to compatible ports; and every sharing rule the profile states for a kind satisfied by the plate.
@@ -251,9 +259,10 @@ discussion decision it rests on where one exists.
 
 ### 6.8 Knowledge boundary
 
-- **R31.** The system's knowledge of any environment shall be exactly the sum of its own receipts. It shall
-  never observe, import, or reason about pre-existing state. A collision with a pre-existing resource is
-  refused by the cloud API and surfaces as a stopped, named run. A carried serving is read from the one receipt
+- **R31.** The system's knowledge of any environment shall be exactly the sum of its own receipts and of what a
+  run observes under the names its instance holds (R13c). It shall never import or reason about any other
+  pre-existing state. A pre-existing resource under an instance name is skipped when it has the dish's declared
+  settings and stops the run by name when it does not (R13c). A carried serving is read from the one receipt
   the plate names; the provisioning command shall never search receipts or compute a difference between a
   plate and a receipt.
 
