@@ -10,8 +10,9 @@ a later record supersedes an earlier one.
 ## The metaphor
 
 The model is a restaurant. The **chef** makes **dishes** from **ingredients** and writes their **recipes**.
-The **menu** lists what has been made. A diner places an order through the **provisioning form**, advised by the
-**consigliere**; the order names a **plate**. The **kitchen** cooks the order and hands back a **receipt**.
+The **menu** lists what has been made. A diner places an order with the **waiter** (the provisioning form),
+advised by the **consigliere**; the order names a **plate** for a **table**. The **kitchen** cooks it, the plate
+is served to the table, and the kitchen hands back a **receipt**.
 
 ## Layer 1 — Nova Lingua / Nova Locutio (what already exists)
 
@@ -243,6 +244,9 @@ permits sharing for that kind (one database instance serving two services in a l
 forbidden in production by a profile rule on the plate). A need that no single dish satisfies is remedied by
 a chef composing a dish or by the needs-list author splitting the need, never by the mechanism (decision 28).
 
+**Table.** A provisioned environment: what stands in the cloud. A plate is ordered for a table, the instance
+seats it, and its receipts say what landed on it.
+
 **Test provisioning.** A provisioning run made to produce evidence rather than an environment for use: the
 provision-and-scrub of a newly composed dish, and the periodic re-provisioning that renews a dish's
 provisionable-as-of attestation. It runs the chef's **harness plate** under a test instance (a lineage of its own,
@@ -315,7 +319,7 @@ need"). Trust in a claim is expressed with NL's existing attestation verbs on it
 trusts-claims-about within a domain); retraction, recency and the commons apply unchanged. No new claim kind
 or verb is introduced.
 
-**Provisioning form.** Where an order is placed: pick what to run (a release, resolved to its needs list, or a needs
+**Provisioning form** (waiter). Where an order is placed: pick what to run (a release, resolved to its needs list, or a needs
 list directly), what kind (a profile), and which lineage this is the next generation of; the plate is looked
 up, the instance written by the instance generator. Kept
 separate from the configurator because different groups may operate them.
