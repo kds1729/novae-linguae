@@ -20,7 +20,7 @@
 use super::kitchen::{self, RunReport, StepStatus};
 use super::planner;
 use crate::interp::{decode_value, eval_predicate_env, Val};
-use crate::plan::{ground, observe, Readiness};
+use crate::plan::{ground, observe_with, Readiness};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value as J};
 use std::collections::{BTreeMap, HashMap};
@@ -504,6 +504,17 @@ impl<'a> Expander<'a> {
                 if let Some(i) = r.get("interval_seconds") {
                     d["interval_seconds"] = i.clone();
                 }
+                // The resource's document read and the listing path (2026-12-15), grounded like the probe.
+                if let Some(doc) = r.get("document") {
+                    let dargs = arr(doc, "args")
+                        .iter()
+                        .map(|b| if b.get("kind").and_then(|k| k.as_str()) == Some("resource-key") { Ok(b.clone()) } else { self.arg(sid, b) })
+                        .collect::<Result<Vec<_>>>()?;
+                    d["document"] = json!({ "probe": doc["probe"], "args": dargs });
+                }
+                if let Some(e) = r.get("exists_when") {
+                    d["exists_when"] = e.clone();
+                }
                 // The settings an existing resource must have to count as this dish's (decided
                 // 2026-12-03): each `equals` grounds to a literal at plan time.
                 let matches = arr(r, "match")
@@ -534,22 +545,19 @@ fn prechecks(step: &J, decls: &[J], sid: &str) -> Result<Vec<J>> {
     for r in arr(step, "refinements").iter().filter(|r| st(r, "kind") == "ensures" && st(r, "state") == "exists") {
         let g = ground(r.get("resource").unwrap_or(&J::Null), &[], &args)?;
         let Some(decl) = decl_for(decls, &g.class, Some(sid)) else { continue };
-        let probe_args = arr(decl, "args")
-            .iter()
-            .map(|a| {
-                if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                    let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                    g.key.get(i).cloned().ok_or_else(|| anyhow!("readiness of `{}` reads key part {i}, but {} has {}", g.class, g.render(), g.key.len()))
-                } else {
-                    Ok(a.clone())
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        out.push(json!({
+        let probe_args = planner::key_args(&arr(decl, "args"), &g)?;
+        let mut pc = json!({
             "resource": { "class": g.class, "key": g.key.iter().map(|v| json!({ "kind": "lit", "value": v })).collect::<Vec<_>>() },
             "probe": { "target": decl["probe"], "args": probe_args },
             "match": decl.get("match").cloned().unwrap_or(json!([])),
-        }));
+        });
+        if let Some(d) = planner::document_for(decl, &g)? {
+            pc["document"] = d;
+        }
+        if let Some(e) = decl.get("exists_when") {
+            pc["exists_when"] = e.clone();
+        }
+        out.push(pc);
     }
     Ok(out)
 }
@@ -597,7 +605,30 @@ fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(
         let name = rec.pointer("/name_hints/0").and_then(|n| n.as_str()).unwrap_or(&probe);
         bail!("credentials-rejected: observing with {name} answered {s}; no observation expects it (check the run's credentials and permissions)");
     }
-    observe(&r, readiness.as_ref())
+    let exists_when = decl.get("exists_when").and_then(|e| e.get("path")).and_then(|p| p.as_array()).cloned();
+    let (status, seen) = observe_with(&r, readiness.as_ref(), exists_when.as_deref())?;
+    // Readiness read from the resource's document, when the class declares one (2026-12-15).
+    if let (Some("exists"), Some(doc), Some(rd)) = (seen, decl.get("document"), readiness.as_ref()) {
+        let dname = st(doc, "probe");
+        let drec = lib.fns.get(&dname).ok_or_else(|| anyhow!("document probe {dname} not in the records directory"))?;
+        let dbody = drec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("document probe {dname}: body missing"))?;
+        let dargs = arr(doc, "args")
+            .iter()
+            .map(|a| {
+                if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
+                    key.get(a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize).cloned().ok_or_else(|| anyhow!("document key part out of range"))
+                } else {
+                    Ok(a.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(d) = crate::plan::document_of(&call(dbody, &dargs, &[])?) {
+            if rd.holds(&d.to_string()) {
+                return Ok((status, Some("ready")));
+            }
+        }
+    }
+    Ok((status, seen))
 }
 
 fn decl_for<'a>(decls: &'a [J], class: &str, sid: Option<&str>) -> Option<&'a J> {

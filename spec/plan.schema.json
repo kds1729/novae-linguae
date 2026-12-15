@@ -287,6 +287,54 @@
                           }
                         }
                       }
+                    },
+                    "document": {
+                      "type": "object",
+                      "required": [
+                        "target",
+                        "args"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "target": {
+                          "type": "string",
+                          "pattern": "^fn_[0-9a-f]{64}$"
+                        },
+                        "args": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "description": "Where the resource's document is read for `match` and a skipped step's outputs (added 2026-12-15). Not read by the checker."
+                    },
+                    "exists_when": {
+                      "type": "object",
+                      "required": [
+                        "path"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "path": {
+                          "type": "array",
+                          "items": {
+                            "type": [
+                              "string",
+                              "integer"
+                            ]
+                          }
+                        }
+                      },
+                      "description": "A resource observed through a listing (added 2026-12-15): the probe answers a document; the resource exists when this path is present and is absent when it is not."
                     }
                   }
                 }
@@ -414,6 +462,54 @@
               "limit_seconds": {
                 "type": "integer",
                 "minimum": 1
+              },
+              "document": {
+                "type": "object",
+                "required": [
+                  "target",
+                  "args"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "pattern": "^fn_[0-9a-f]{64}$"
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                "description": "Where the resource's document is read for `ready_when` (added 2026-12-15, gcp-provisioning-poc): `probe` decides exists/absent, the document decides ready. Held to the probe's rules (resolves, arity, literal arguments)."
+              },
+              "exists_when": {
+                "type": "object",
+                "required": [
+                  "path"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "array",
+                    "items": {
+                      "type": [
+                        "string",
+                        "integer"
+                      ]
+                    }
+                  }
+                },
+                "description": "A resource observed through a listing (added 2026-12-15): the probe answers a document; the resource exists when this path is present and is absent when it is not."
               }
             }
           }

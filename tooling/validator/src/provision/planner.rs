@@ -146,15 +146,9 @@ fn readiness_for<'a>(decls: &'a [J], class: &str, serving: &str) -> Option<&'a J
         .or_else(|| decls.iter().filter(cls).find(|d| d.get("serving").is_none()))
 }
 
-/// Build a wait step for ground resource `g` from its class's readiness declaration.
-fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
-    let probe = decl.get("probe").and_then(|p| p.as_str()).ok_or_else(|| anyhow!("readiness of `{}` has no probe", g.class))?;
-    let args = decl
-        .get("args")
-        .and_then(|a| a.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+/// A readiness declaration's probe arguments with `resource-key` parts filled from `g`'s key.
+pub(crate) fn key_args(args: &[J], g: &Ground) -> Result<Vec<J>> {
+    args.iter()
         .map(|a| {
             if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
                 let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
@@ -163,7 +157,21 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
                 Ok(a.clone())
             }
         })
-        .collect::<Result<Vec<J>>>()?;
+        .collect()
+}
+
+/// A declaration's document read (2026-12-15), grounded for `g`: `{target, args}`, if declared.
+pub(crate) fn document_for(decl: &J, g: &Ground) -> Result<Option<J>> {
+    let Some(d) = decl.get("document") else { return Ok(None) };
+    let target = d.get("probe").or_else(|| d.get("target")).cloned().unwrap_or(J::Null);
+    let args = key_args(&d.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default(), g)?;
+    Ok(Some(json!({ "target": target, "args": args })))
+}
+
+/// Build a wait step for ground resource `g` from its class's readiness declaration.
+fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
+    let probe = decl.get("probe").and_then(|p| p.as_str()).ok_or_else(|| anyhow!("readiness of `{}` has no probe", g.class))?;
+    let args = key_args(&decl.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default(), g)?;
     let limit = decl.get("limit_seconds").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("readiness of `{}` has no limit_seconds", g.class))?;
     let interval = decl.get("interval_seconds").and_then(|v| v.as_i64()).unwrap_or(15);
     let mut w = json!({
@@ -173,6 +181,12 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
     });
     if until == "ready" {
         w["ready_when"] = decl.get("ready_when").cloned().ok_or_else(|| anyhow!("readiness of `{}` has no ready_when", g.class))?;
+        if let Some(d) = document_for(decl, g)? {
+            w["document"] = d;
+        }
+    }
+    if let Some(e) = decl.get("exists_when") {
+        w["exists_when"] = e.clone();
     }
     Ok(w)
 }

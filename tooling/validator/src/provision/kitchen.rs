@@ -29,7 +29,7 @@
 //! agent can follow a run. When the world says the run was interrupted, no further step starts and
 //! a wait in progress fails as `interrupted`; the report, and so the receipt, still gets written.
 
-use crate::plan::{observe, Readiness};
+use crate::plan::{observe_with, Readiness};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value as J};
 use std::collections::BTreeMap;
@@ -491,11 +491,17 @@ fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &pname, s));
         }
-        let (status, seen) = observe(&result, None)?;
+        let (status, seen) = observe_with(&result, None, exists_path(c).as_deref())?;
         match seen {
             Some("absent") => absent.push(what),
             Some(_) => {
-                let doc = decode_result(&result).2.unwrap_or(J::Null);
+                // The settings are read from the resource's document when the class declares a
+                // document read (2026-12-15); otherwise from the probe's own answer.
+                let doc = match c.get("document") {
+                    Some(d) => read_document(d, l, records, bodies, world)?,
+                    None => decode_result(&result).2,
+                }
+                .unwrap_or(J::Null);
                 for m in c.get("match").and_then(|m| m.as_array()).cloned().unwrap_or_default() {
                     let path = m.get("path").and_then(|p| p.as_array()).cloned().unwrap_or_default();
                     let want = m.get("equals").cloned().unwrap_or(J::Null);
@@ -527,6 +533,23 @@ fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
     }
 }
 
+/// The listing path of a wait step or precheck (`exists_when.path`), if declared.
+fn exists_path(v: &J) -> Option<Vec<J>> {
+    v.get("exists_when").and_then(|e| e.get("path")).and_then(|p| p.as_array()).cloned()
+}
+
+/// Read a resource's document (`{target, args}`: a record answering `Maybe Json` or `{status, body}`).
+fn read_document(d: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<Option<J>> {
+    let target = d.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: a document read has no target"))?;
+    let (name, body) = resolve_body(target, records, bodies)?;
+    let args: Vec<J> = d.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let result = (world.call)(body, &args, &[])?;
+    if let Some(s) = auth_rejected(&result) {
+        return Err(credentials_rejected(l, &name, s));
+    }
+    Ok(crate::plan::document_of(&result))
+}
+
 fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<(String, BTreeMap<String, J>)> {
     let until = step.get("until").and_then(|u| u.as_str()).unwrap_or("");
     let target = step.pointer("/probe/target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: wait has no probe"))?;
@@ -547,7 +570,16 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &name, s));
         }
-        let (status, observed) = observe(&result, readiness.as_ref())?;
+        let (status, mut observed) = observe_with(&result, readiness.as_ref(), exists_path(step).as_deref())?;
+        // Readiness read from the resource's document (2026-12-15): the probe says it exists, the
+        // document says whether it is usable.
+        if until == "ready" && observed == Some("exists") {
+            if let (Some(d), Some(r)) = (step.get("document"), readiness.as_ref()) {
+                if read_document(d, l, records, bodies, world)?.is_some_and(|doc| r.holds(&doc.to_string())) {
+                    observed = Some("ready");
+                }
+            }
+        }
         let reached = match until {
             "ready" => observed == Some("ready"),
             "absent" => observed == Some("absent"),
@@ -1012,6 +1044,109 @@ mod tests {
         let (rep, calls) = run_precheck(&f, http(403, r#"{"error":"forbidden"}"#));
         assert!(rep.first_failure().unwrap().detail.starts_with("credentials-rejected"));
         assert_eq!(calls, vec!["get".to_string()]);
+    }
+
+    // ------------------------------------------------------------ document reads (commons record shapes)
+
+    /// The `Maybe Json` a commons `…getbody` record returns on a 200, in the evaluator's encoding.
+    fn just_doc(fields: &[(&str, &str)]) -> J {
+        let entries: Vec<J> = fields.iter().map(|(k, v)| json!({ "key": k, "value": { "kind": "variant", "tag": "JStr", "payload": s(v) } })).collect();
+        json!({ "kind": "variant", "tag": "Just", "payload": { "kind": "variant", "tag": "JObj", "payload": { "kind": "map", "entries": entries } } })
+    }
+    fn nothing() -> J {
+        json!({ "kind": "variant", "tag": "None" })
+    }
+    fn int(n: i64) -> J {
+        json!({ "kind": "int", "value": n })
+    }
+
+    #[test]
+    fn a_wait_reads_readiness_from_the_document_when_the_probe_is_status_only() {
+        let mut f = fixture();
+        let body = op("body", 1, &mut f.records, &mut f.bodies);
+        let mut p = the_plan(&f, 900);
+        p["steps"][1]["document"] = json!({ "target": body, "args": [s("db")] });
+        let reads = AtomicU64::new(0);
+        let call = |b: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(b).as_str() {
+                "create" | "user" => int(200),
+                "get" => int(200),
+                "body" => {
+                    if reads.fetch_add(1, Ordering::SeqCst) < 2 { just_doc(&[("state", "PENDING_CREATE")]) } else { just_doc(&[("state", "RUNNABLE")]) }
+                }
+                _ => int(500),
+            })
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        // The create's `link` output cannot come from an int answer: drop it for this record shape.
+        p["steps"][0].as_object_mut().unwrap().remove("outputs");
+        p["steps"][2]["args"][1] = json!({ "kind": "variant", "tag": "LaterJson", "payload": s(r#"{"password":"{{secret}}"}"#) });
+        let rep = run_plan(&p, &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(reads.load(Ordering::SeqCst), 3, "ready on the third document read");
+    }
+
+    #[test]
+    fn a_precheck_matches_settings_and_reads_outputs_from_the_document() {
+        let mut f = fixture();
+        let body = op("body", 1, &mut f.records, &mut f.bodies);
+        let mut p = precheck_plan(&f);
+        p["steps"][0]["precheck"][0]["document"] = json!({ "target": body, "args": [s("db")] });
+        let calls: Mutex<Vec<String>> = Mutex::new(vec![]);
+        let call = |b: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            let w = which(b);
+            calls.lock().unwrap().push(w.clone());
+            Ok(match w.as_str() {
+                "get" => int(200),
+                "body" => just_doc(&[("tier", "small"), ("selfLink", "https://x/old")]),
+                _ => int(200),
+            })
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&p, &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert!(rep.steps[0].detail.starts_with("skipped"), "{}", rep.steps[0].detail);
+        assert_eq!(rep.outputs["s1/create"]["link"], s("https://x/old"));
+        assert_eq!(calls.lock().unwrap().clone(), vec!["get".to_string(), "body".into()], "no create call");
+    }
+
+    #[test]
+    fn a_resource_seen_through_a_listing_is_absent_when_its_path_is_gone() {
+        let mut f = fixture();
+        let list = op("list", 1, &mut f.records, &mut f.bodies);
+        let del = op("del", 1, &mut f.records, &mut f.bodies);
+        let plan = json!({ "kind": "plan", "schema_version": "0.1.0", "assume": [],
+            "steps": [
+                { "label": "s1/conn-delete", "target": del, "args": [s("net")],
+                  "refinements": [{ "kind": "ensures", "resource": res("psa-connection", "net"), "state": "absent" }] },
+                { "kind": "wait", "label": "wait/psa-connection/net", "resource": res("psa-connection", "net"), "until": "absent",
+                  "probe": { "target": list, "args": [s("net")] }, "exists_when": { "path": ["connections", "0"] },
+                  "interval_seconds": 5, "limit_seconds": 60 } ],
+            "waves": [[0], [1]] });
+        let polls = AtomicU64::new(0);
+        let call = |b: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(b).as_str() {
+                "del" => int(200),
+                "list" => {
+                    if polls.fetch_add(1, Ordering::SeqCst) < 1 {
+                        json!({ "kind": "variant", "tag": "Just", "payload": s(r#"{"connections":[{"peering":"servicenetworking-googleapis-com"}]}"#) })
+                    } else {
+                        json!({ "kind": "variant", "tag": "Just", "payload": s("{}") })
+                    }
+                }
+                _ => int(500),
+            })
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&plan, &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(polls.load(Ordering::SeqCst), 2, "absent once the listing no longer shows it");
+    }
+
+    #[test]
+    fn a_document_probe_answering_none_is_no_observation() {
+        assert_eq!(crate::plan::observe_with(&nothing(), None, None).unwrap(), (0, None));
+        assert_eq!(crate::plan::observe_with(&just_doc(&[("state", "READY")]), None, None).unwrap().1, Some("exists"));
     }
 
     #[test]
