@@ -42,6 +42,11 @@ python3 -I evolution/gcp-provisioning-poc/prototype/gate.py                # nee
 9. the foreign network removed, **provision**, then **provision again with the same instance** → the second
    run skips every resource that exists with the dish's settings (R13c) and is PROVISIONED.
 10. **scrub** the second run's receipt → SCRUBBED; **audit** → CLEAN.
+11. **provision --dry-run** → lists what would run; nothing is created and no receipt is written.
+12. **provision --parallel 4** → PROVISIONED; the progress log holds every step's start and end.
+13. **scrub without --confirm** → refused before anything runs; **scrub --dry-run** lists the deletes.
+14. **scrub --keep s3** → everything but the kept serving goes; keeping an unknown serving is refused.
+15. **scrub the same receipt again** → removes what was kept; **audit** → CLEAN.
 
 The secret path is checked by the fake itself: the database user's create succeeds only if its password
 equals the payload of a version stored in the secret service and no `{{…}}` placeholder reached the wire.
@@ -88,6 +93,25 @@ Added after the gate was first met (R13b amended, R13c, R31 amended); scenarios 
 
 A class with no `match` declaration skips any existing resource under the name unexamined; a class with no
 probe keeps the earlier behaviour (the create runs, and a collision stops the run).
+
+## Running against a real cloud (2026-12-15)
+
+Seven additions, each learned from an earlier mechanism that provisioned and scrubbed real environments
+on a live cloud many times. Scenarios 11–15 of the gate exercise them; the kitchen and credential tests
+cover the rest.
+
+| Addition | What | Why |
+|---|---|---|
+| Credentials the run fetches itself | An instance may name a source per `{{secret:NAME}}` placeholder: `"credentials": {"Bearer": {"source": "google-adc"}}` (`design/schemas/instance.schema.json`). The run fetches a token before the first step (a missing login stops it before any effect) and before every call, renewing it before it expires (`tooling/validator/src/provision/credentials.rs`: the ADC file, a user login or a service account key, else the VM's metadata server). | A token handed to a run once expired in the middle of a long wait; every later call was refused. |
+| `credentials-rejected` | A 401 or 403 anywhere (operation, precheck, wait, scrub's observations, audit) fails the step at once. | A wait read a 401 as "not yet" and polled with bad credentials until its limit. |
+| Concurrency | `--parallel N`: up to N steps of one wave run at once, each worker preparing its own effect-boundary state. Same stop rule: after a wave with a failure, no later wave starts. | Real provisioning is dominated by slow, independent creates. |
+| Progress as it happens | Each step's start and end on stderr, and with `--progress <file>` as JSON lines, flushed per line. | A person or an agent follows a run and reacts to the first failure without waiting for the end. |
+| A receipt on interruption | Ctrl-C (or SIGTERM): no new step starts, a wait in progress fails as `interrupted`, the receipt is written as for any failed run (a second Ctrl-C exits at once). | A stopped run must still be re-runnable and scrubbable. |
+| Dry run, and confirmation before deleting | `provision --dry-run` and `scrub --dry-run` go as far as the check and the observation of every assumption (reads only), list what would run, and stop: no effect, no receipt. `scrub` deletes only with `--confirm <lineage>`. | Look before acting; deleting is protected. |
+| `scrub --keep <serving>` | Leaves named servings standing; the check refuses any delete that still depends on one; the scrub receipt marks them `kept` (`design/schemas/receipt.schema.json`). A later scrub of the same provisioning receipt removes them. | Keep one part of an environment for a while (a bucket of results, say) while the rest goes. |
+
+The default stays one step at a time and acting without a dry run, so existing use is unchanged except
+that `scrub` now needs `--confirm`.
 
 ## Not in the prototype
 

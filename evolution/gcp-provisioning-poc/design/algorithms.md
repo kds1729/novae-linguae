@@ -193,10 +193,16 @@ named stop before any effect.
    boundary, record the trace entry, and extract the declared outputs by path. For a wait step: call the
    probe at the declared interval until `ready_when` holds, or until `limit_seconds` elapse, which fails the
    step as `wait-timeout(step, resource)`. A `secret`-typed value is generated when first needed and
-   discarded when the run ends; it is never written anywhere.
+   discarded when the run ends; it is never written anywhere. A 401 or 403 answer to any call or probe
+   fails its step at once as `credentials-rejected`; a wait never reads it as "not yet". Credentials the
+   instance names (`credentials`) are fetched by the run before the first step and before every call.
+   Each step's start and end is reported as it happens. *(Added 2026-12-15; prototype README, "Running
+   against a real cloud".)*
 9. **Stop on failure.** The first failed step stops the run (principle 1): no later wave starts; steps in
    the same wave finish or fail on their own. The receipt records every serving as `provisioned`, `failed`
-   (with the step and the cloud's answer) or `not-started`.
+   (with the step and the cloud's answer) or `not-started`. An operator's interrupt is a failure of the
+   same kind: no further step starts, a wait in progress fails as `interrupted`, and the receipt is
+   written. A dry run stops after step 7 with no effect and no receipt. *(Added 2026-12-15.)*
 10. **Receipt.** Write and publish the receipt with status per serving, outputs per port (secret references
     only, by type), the ground resources each serving ensured (with their states), the plan, the cleanup
     manifest copied from the plate, and traces where policy retains them. For each carried serving publish
@@ -258,7 +264,9 @@ before what they depend on by construction.
 2. **What to delete.** Every serving of `K` with status `provisioned` whose latest `held-by` statement does
    not name another receipt. Carried servings (`status = carried`) are left alone: they belong to the
    receipt they were carried from, which is where they are scrubbed. Servings a `cleanup-done` statement
-   already covers are skipped.
+   already covers are skipped. Servings the operator names to keep are left standing; the check (step 4)
+   then refuses any delete that still depends on one, and the scrub receipt marks them `kept`. Deleting
+   needs the operator to confirm the lineage. *(Added 2026-12-15.)*
 3. **Expand** the retire steps of those servings' recipes, recursively through components, binding names and
    placements from `K.instance` and outputs from `K`'s recorded outputs.
 4. **Plan** (section 6) over the retire steps, **check** with `check-plan`, probing assumptions; stop on

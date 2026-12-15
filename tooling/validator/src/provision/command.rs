@@ -11,6 +11,11 @@
 //! Nothing here chooses, searches or substitutes: a missing or mismatched record stops the run by
 //! name before any effect (principle 1). Prototype scope (phase 3): dishes without components,
 //! no carried servings, no policy layer beyond the caller's grants.
+//!
+//! A dry run (`Env::dry_run`) goes as far as the check and the observation of every assumption
+//! (reads only), lists the steps it would run, and stops: no effect, no receipt. `scrub` may
+//! leave named servings standing (`keep`); the check then refuses any delete that still depends
+//! on them, and the scrub receipt records them as `kept`.
 
 use super::kitchen::{self, RunReport, StepStatus};
 use super::planner;
@@ -560,11 +565,16 @@ fn expander<'a>(servs: &'a [Serving], plate: &J, source: Source<'a>) -> Result<E
 pub struct Env<'a> {
     pub world: kitchen::World<'a>,
     pub now: &'a mut dyn FnMut() -> String,
+    /// Plan, check and observe, list what would run, and stop before any effect.
+    pub dry_run: bool,
 }
+
+/// The world's call, as observations use it.
+type Call<'a> = dyn Fn(&J, &[J], &[(String, String)]) -> Result<J> + Sync + 'a;
 
 /// Observe one resource through its class's readiness declaration (a probe with the resource's
 /// key substituted). Returns the observed state, or `None` when the answer is not a world fact.
-fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &mut dyn FnMut(&J, &[J], &[(String, String)]) -> Result<J>) -> Result<(i64, Option<&'static str>)> {
+fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(i64, Option<&'static str>)> {
     let probe = st(decl, "probe");
     let rec = lib.fns.get(&probe).ok_or_else(|| anyhow!("probe {probe} not in the records directory"))?;
     let body = rec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("probe {probe}: body missing"))?;
@@ -583,6 +593,10 @@ fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &mut dyn FnMut(&J,
         equals: rw.get("equals").and_then(|e| e.get("value")).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
     });
     let r = call(body, &args, &[])?;
+    if let Some(s) = kitchen::auth_rejected(&r) {
+        let name = rec.pointer("/name_hints/0").and_then(|n| n.as_str()).unwrap_or(&probe);
+        bail!("credentials-rejected: observing with {name} answered {s}; no observation expects it (check the run's credentials and permissions)");
+    }
     observe(&r, readiness.as_ref())
 }
 
@@ -658,7 +672,9 @@ pub struct Outcome {
     pub ok: bool,
 }
 
-fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>, decls: &[J]) -> Result<(J, RunReport)> {
+/// Check the plan, observe its assumptions, and run it — or, in a dry run, list what would run
+/// and return no report.
+fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>, decls: &[J]) -> Result<(J, Option<RunReport>)> {
     let plan = planner::with_hash(planned)?;
     let rep = crate::check_plan(&plan, &lib.fns, &lib.bodies)?;
     match &rep.outcome {
@@ -679,11 +695,28 @@ fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>
             None => bail!("assumption-unobservable: {} = {want} (the probe answered {status}) — nothing ran", g.render()),
         }
     }
-    let run = kitchen::run_plan(&plan, &lib.fns, &lib.bodies, true, &mut env.world)?;
+    if env.dry_run {
+        for s in arr(&plan, "steps").iter() {
+            let what = if s.get("kind").and_then(|k| k.as_str()) == Some("wait") {
+                format!("wait until {}", st(s, "until"))
+            } else {
+                lib.fns.get(&st(s, "target")).and_then(|r| r.pointer("/name_hints/0")).and_then(|n| n.as_str()).unwrap_or("").to_string()
+            };
+            lines.push(format!("{:<12}{:<52}{}", "would-run", st(s, "label"), what));
+        }
+        return Ok((plan, None));
+    }
+    let run = kitchen::run_plan(&plan, &lib.fns, &lib.bodies, true, &env.world)?;
     for s in &run.steps {
         lines.push(format!("{:<12}{:<52}{}", report_status(&s.status), s.label, s.detail));
     }
-    Ok((plan, run))
+    Ok((plan, Some(run)))
+}
+
+/// What a dry run hands back: the checked plan and the report lines, no receipt.
+fn dry_outcome(mut lines: Vec<String>, plan: J) -> Outcome {
+    lines.push("DRY-RUN      nothing ran; no receipt".into());
+    Outcome { lines, plan, receipt: J::Null, ok: true }
 }
 
 // ---------------------------------------------------------------------------- provision (section 5)
@@ -726,6 +759,7 @@ pub fn provision(lib: &Library, needs_addr: &str, plate_addr: &str, inst_addr: &
         lines.push(format!("plan      {l}"));
     }
     let (plan, run) = run_checked(lib, planned.plan, env, &mut lines, &decls)?;
+    let Some(run) = run else { return Ok(dry_outcome(lines, plan)) };
 
     let mut rs = Vec::new();
     for s in &servs {
@@ -794,7 +828,7 @@ fn receipt_step_outputs(receipt: &J, servs: &[Serving]) -> BTreeMap<String, BTre
     m
 }
 
-pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome> {
+pub fn scrub(lib: &Library, receipt_addr: &str, keep: &[String], env: &mut Env) -> Result<Outcome> {
     let k = lib.get(receipt_addr, "rcpt")?;
     if st(k, "receipt_kind") != "provisioning" {
         bail!("not-a-provisioning-receipt: {receipt_addr} is a {} receipt", st(k, "receipt_kind"));
@@ -810,7 +844,18 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
             bail!("receipt-mismatch: serving {} stood as {}, the plate pins {}", s.id, st(&rs, "dish"), s.dish_addr);
         }
     }
-    let todo: Vec<String> = arr(k, "servings").iter().filter(|s| matches!(st(s, "status").as_str(), "provisioned" | "failed")).map(|s| st(s, "id")).collect();
+    for sid in keep {
+        if !arr(k, "servings").iter().any(|s| st(s, "id") == *sid) {
+            bail!("keep-unknown: {sid} is not a serving of {receipt_addr}");
+        }
+        lines.push(format!("keep      {sid} — left standing"));
+    }
+    let todo: Vec<String> = arr(k, "servings")
+        .iter()
+        .filter(|s| matches!(st(s, "status").as_str(), "provisioned" | "failed"))
+        .map(|s| st(s, "id"))
+        .filter(|sid| !keep.contains(sid))
+        .collect();
     let outs = receipt_step_outputs(k, &servs);
     let ex = expander(&servs, plate, Source::Receipt(&outs))?;
     let mut decls = Vec::new();
@@ -899,6 +944,10 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
     }
 
     let mut scrubbed_all = true;
+    if steps.is_empty() && env.dry_run {
+        lines.push("plan      nothing left to delete".into());
+        return Ok(dry_outcome(lines, J::Null));
+    }
     let (scrub_plan, statuses): (J, BTreeMap<String, bool>) = if steps.is_empty() {
         lines.push("plan      nothing left to delete".into());
         (J::Null, todo.iter().map(|s| (s.clone(), true)).collect())
@@ -908,6 +957,7 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
             lines.push(format!("plan      {l}"));
         }
         let (plan, run) = run_checked(lib, planned.plan, env, &mut lines, &decls)?;
+        let Some(run) = run else { return Ok(dry_outcome(lines, plan)) };
         let steps = arr(&plan, "steps");
         let mut ok: BTreeMap<String, bool> = todo.iter().map(|s| (s.clone(), true)).collect();
         for (i, s) in steps.iter().enumerate() {
@@ -934,6 +984,9 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
         .iter()
         .map(|s| {
             let sid = st(s, "id");
+            if keep.contains(&sid) {
+                return json!({ "id": sid, "dish": s["dish"], "recipe": s["recipe"], "status": "kept", "resources": s.get("resources").cloned().unwrap_or(json!([])) });
+            }
             let done = statuses.get(&sid).copied();
             let status = match done {
                 Some(true) => "scrubbed",

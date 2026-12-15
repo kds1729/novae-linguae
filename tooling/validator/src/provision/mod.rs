@@ -7,3 +7,4 @@
 pub mod planner;
 pub mod kitchen;
 pub mod command;
+pub mod credentials;

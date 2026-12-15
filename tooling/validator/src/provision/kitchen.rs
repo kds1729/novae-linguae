@@ -18,11 +18,23 @@
 //! `{{secret:<name>}}` the effect boundary substitutes only inside the live call — so the value
 //! never enters a record, a trace, an output or this report. One secret per serving (the label's
 //! prefix), generated when first needed and dropped when the run ends.
+//!
+//! Credentials (2026-12-15): a 401 or 403 answer anywhere (an operation, a precheck, a wait's
+//! probe) fails the step at once as `credentials-rejected`. No step expects one, and a wait would
+//! otherwise read it as "not yet" and poll with bad credentials until its limit.
+//!
+//! Running (2026-12-15): steps of one wave run concurrently, up to `World::parallel` at a time
+//! (1 = one after another, as before). The stop rule is unchanged: after a wave with a failure no
+//! later wave starts. Each step reports a start and an end event as it happens, so a person or an
+//! agent can follow a run. When the world says the run was interrupted, no further step starts and
+//! a wait in progress fails as `interrupted`; the report, and so the receipt, still gets written.
 
 use crate::plan::{observe, Readiness};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value as J};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// How one step ended.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,11 +70,57 @@ impl RunReport {
 
 /// What the kitchen needs from the world, injected so the logic is testable without a service:
 /// `call(body, args, secrets)` performs one application through the effect boundary (secrets are
-/// the `{{secret:NAME}}` values in force for it); `sleep(seconds)` paces a wait.
+/// the `{{secret:NAME}}` values in force for it); `sleep(seconds)` paces a wait; `secret()`
+/// generates a value; `event` hears each step start and end; `interrupted()` says the operator
+/// stopped the run; `init_thread()` prepares a worker thread (the effect boundary's state is
+/// per thread); `parallel` is how many steps of a wave may run at once. All shared across worker
+/// threads, so every hook is `Sync`.
 pub struct World<'a> {
-    pub call: &'a mut dyn FnMut(&J, &[J], &[(String, String)]) -> Result<J>,
-    pub sleep: &'a mut dyn FnMut(u64),
-    pub secret: &'a mut dyn FnMut() -> String,
+    pub call: &'a (dyn Fn(&J, &[J], &[(String, String)]) -> Result<J> + Sync),
+    pub sleep: &'a (dyn Fn(u64) + Sync),
+    pub secret: &'a (dyn Fn() -> String + Sync),
+    pub event: &'a (dyn Fn(&Event) + Sync),
+    pub interrupted: &'a (dyn Fn() -> bool + Sync),
+    pub init_thread: &'a (dyn Fn() + Sync),
+    pub parallel: usize,
+}
+
+fn no_event(_: &Event) {}
+fn never_interrupted() -> bool {
+    false
+}
+fn no_init() {}
+
+impl<'a> World<'a> {
+    /// A world with the three essential hooks; no events, never interrupted, one step at a time.
+    pub fn new(
+        call: &'a (dyn Fn(&J, &[J], &[(String, String)]) -> Result<J> + Sync),
+        sleep: &'a (dyn Fn(u64) + Sync),
+        secret: &'a (dyn Fn() -> String + Sync),
+    ) -> Self {
+        World { call, sleep, secret, event: &no_event, interrupted: &never_interrupted, init_thread: &no_init, parallel: 1 }
+    }
+}
+
+/// A step starting or ending, as it happens. `phase`: `start`, `done`, `skipped` or `failed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub index: usize,
+    pub label: String,
+    pub phase: &'static str,
+    pub detail: String,
+}
+
+/// The status of a call that refused its credentials (401 unauthenticated, 403 forbidden).
+pub fn auth_rejected(result: &J) -> Option<i64> {
+    match decode_result(result).0 {
+        Some(s @ (401 | 403)) => Some(s),
+        _ => None,
+    }
+}
+
+fn credentials_rejected(l: &str, name: &str, status: i64) -> anyhow::Error {
+    anyhow!("credentials-rejected: {l} — {name} answered {status}; no step expects it (check the run's credentials and permissions)")
 }
 
 fn serving_of(label: &str) -> &str {
@@ -231,7 +289,7 @@ pub fn run_plan(
     records: &std::collections::HashMap<String, J>,
     bodies: &std::collections::HashMap<String, J>,
     assumptions_observed: bool,
-    world: &mut World,
+    world: &World,
 ) -> Result<RunReport> {
     let report = crate::check_plan(plan, records, bodies)?;
     match report.outcome {
@@ -256,21 +314,68 @@ pub fn run_plan(
     let mut outcomes: Vec<StepOutcome> =
         (0..steps.len()).map(|i| StepOutcome { index: i, label: label(i), status: StepStatus::NotStarted, detail: String::new() }).collect();
     let mut outputs: BTreeMap<String, BTreeMap<String, J>> = BTreeMap::new();
-    let mut secrets: BTreeMap<String, String> = BTreeMap::new();
+    let secrets: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+    // One step, start to end, with its two events. Steps of a wave never read each other's
+    // outputs (a data dependency puts them in different waves), so `outputs` is read-only here.
+    let run_one = |i: usize, outputs: &BTreeMap<String, BTreeMap<String, J>>| -> (usize, Result<(String, BTreeMap<String, J>)>) {
+        let step = &steps[i];
+        let l = label(i);
+        (world.event)(&Event { index: i, label: l.clone(), phase: "start", detail: String::new() });
+        let result = if step.get("kind").and_then(|k| k.as_str()) == Some("wait") {
+            run_wait(step, &l, &records, &bodies, world)
+        } else {
+            run_op(step, &l, &records, &bodies, outputs, &secrets, world)
+        };
+        let (phase, detail) = match &result {
+            Ok((d, _)) if d.starts_with("skipped") => ("skipped", d.clone()),
+            Ok((d, _)) => ("done", d.clone()),
+            Err(e) => ("failed", e.to_string()),
+        };
+        (world.event)(&Event { index: i, label: l, phase, detail });
+        (i, result)
+    };
 
     for wave in waves {
-        for i in wave {
-            let step = &steps[i];
-            let l = label(i);
-            let result = if step.get("kind").and_then(|k| k.as_str()) == Some("wait") {
-                run_wait(step, &l, &records, &bodies, world)
-            } else {
-                run_op(step, &l, &records, &bodies, &outputs, &mut secrets, world)
-            };
+        if (world.interrupted)() {
+            break;
+        }
+        let results: Vec<(usize, Result<(String, BTreeMap<String, J>)>)> = if world.parallel > 1 && wave.len() > 1 {
+            let next = AtomicUsize::new(0);
+            let done = Mutex::new(Vec::new());
+            let shared = &outputs;
+            std::thread::scope(|scope| -> Result<()> {
+                for _ in 0..world.parallel.min(wave.len()) {
+                    std::thread::Builder::new().stack_size(WORKER_STACK_BYTES).spawn_scoped(scope, || {
+                        (world.init_thread)();
+                        loop {
+                            let k = next.fetch_add(1, Ordering::SeqCst);
+                            if k >= wave.len() || (world.interrupted)() {
+                                break;
+                            }
+                            let r = run_one(wave[k], shared);
+                            done.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+                        }
+                    })?;
+                }
+                Ok(())
+            })?;
+            done.into_inner().unwrap_or_else(|p| p.into_inner())
+        } else {
+            let mut v = Vec::new();
+            for &i in &wave {
+                if (world.interrupted)() {
+                    break;
+                }
+                v.push(run_one(i, &outputs));
+            }
+            v
+        };
+        for (i, result) in results {
             match result {
                 Ok((detail, outs)) => {
                     if !outs.is_empty() {
-                        outputs.insert(l.clone(), outs);
+                        outputs.insert(outcomes[i].label.clone(), outs);
                     }
                     outcomes[i].status = StepStatus::Done;
                     outcomes[i].detail = detail;
@@ -289,14 +394,18 @@ pub fn run_plan(
     Ok(RunReport { steps: outcomes, outputs })
 }
 
+/// A worker thread's stack. Operation bodies are shallow (an HTTP call and a little JSON); the
+/// evaluator's deep-recursion budget is for proofs and generated cases, not for these.
+const WORKER_STACK_BYTES: usize = 64 << 20;
+
 fn run_op(
     step: &J,
     l: &str,
     records: &BTreeMap<String, J>,
     bodies: &BTreeMap<String, J>,
     outputs: &BTreeMap<String, BTreeMap<String, J>>,
-    secrets: &mut BTreeMap<String, String>,
-    world: &mut World,
+    secrets: &Mutex<BTreeMap<String, String>>,
+    world: &World,
 ) -> Result<(String, BTreeMap<String, J>)> {
     let target = step.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: no target"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
@@ -315,11 +424,15 @@ fn run_op(
         .collect::<Result<Vec<J>>>()?;
     let mut in_force = Vec::new();
     if uses_secret {
+        // One value per serving, shared by that serving's steps even when they run concurrently.
         let n = secret_name(l);
-        let v = secrets.entry(n.clone()).or_insert_with(|| (world.secret)()).clone();
+        let v = secrets.lock().unwrap_or_else(|p| p.into_inner()).entry(n.clone()).or_insert_with(|| (world.secret)()).clone();
         in_force.push((n, v));
     }
     let result = (world.call)(body, &args, &in_force)?;
+    if let Some(s) = auth_rejected(&result) {
+        return Err(credentials_rejected(l, &name, s));
+    }
     let (status, ok, doc) = decode_result(&result);
     let shown = status.map(|s| s.to_string()).unwrap_or_else(|| "a value".into());
     if !ok {
@@ -362,7 +475,7 @@ fn render_resource(r: &J) -> String {
 /// Probe what a create step would make. `None`: everything absent, run the call. `Some((what,
 /// answer))`: everything present and matching, skip the step (the first probe's JSON answer feeds
 /// its outputs). Anything else is a named failure.
-fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &mut World) -> Result<Option<(String, J)>> {
+fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<Option<(String, J)>> {
     let checks = step.get("precheck").and_then(|p| p.as_array()).cloned().unwrap_or_default();
     if checks.is_empty() {
         return Ok(None);
@@ -375,6 +488,9 @@ fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         let (pname, pbody) = resolve_body(target, records, bodies)?;
         let args: Vec<J> = c.pointer("/probe/args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
         let result = (world.call)(pbody, &args, &[])?;
+        if let Some(s) = auth_rejected(&result) {
+            return Err(credentials_rejected(l, &pname, s));
+        }
         let (status, seen) = observe(&result, None)?;
         match seen {
             Some("absent") => absent.push(what),
@@ -411,7 +527,7 @@ fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
     }
 }
 
-fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &mut World) -> Result<(String, BTreeMap<String, J>)> {
+fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<(String, BTreeMap<String, J>)> {
     let until = step.get("until").and_then(|u| u.as_str()).unwrap_or("");
     let target = step.pointer("/probe/target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: wait has no probe"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
@@ -428,6 +544,9 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
     loop {
         polls += 1;
         let result = (world.call)(body, &args, &[])?;
+        if let Some(s) = auth_rejected(&result) {
+            return Err(credentials_rejected(l, &name, s));
+        }
         let (status, observed) = observe(&result, readiness.as_ref())?;
         let reached = match until {
             "ready" => observed == Some("ready"),
@@ -446,15 +565,18 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         }
         (world.sleep)(interval);
         waited += interval;
+        if (world.interrupted)() {
+            return Err(anyhow!("interrupted: {l} — the run was stopped during the wait ({polls} poll(s), {waited}s; last answer {status})"));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Arc;
 
     fn s(v: &str) -> J {
         json!({ "kind": "string", "value": v })
@@ -517,38 +639,55 @@ mod tests {
           "waves": [[0], [1], [2]] })
     }
 
+    /// Three independent creates (a, b, c) in one wave, each with a secret, then nothing else.
+    fn wide_plan(f: &Fixture) -> J {
+        let step = |sid: &str, name: &str| {
+            json!({ "label": format!("{sid}/create"), "target": f.create,
+                    "args": [s("proj"), { "kind": "variant", "tag": "LaterJson", "payload": s(&format!(r#"{{"name":"{name}","password":"{{{{secret}}}}"}}"#)) }],
+                    "refinements": [{ "kind": "ensures", "resource": res("db", name), "state": "exists" }] })
+        };
+        json!({ "kind": "plan", "schema_version": "0.1.0", "assume": [],
+          "steps": [step("s1", "a"), step("s2", "b"), step("s3", "c")], "waves": [[0, 1, 2]] })
+    }
+
     fn which(body: &J) -> String {
         body.pointer("/body/name").and_then(|n| n.as_str()).unwrap_or("").to_string()
+    }
+
+    fn quiet_sleep(_: u64) {}
+    fn fixed_secret() -> String {
+        "x".to_string()
     }
 
     #[test]
     fn runs_waves_waits_until_ready_and_threads_outputs_and_secrets() {
         let f = fixture();
-        let calls: Rc<RefCell<Vec<(String, Vec<J>, Vec<(String, String)>)>>> = Rc::new(RefCell::new(vec![]));
-        let polls = Rc::new(RefCell::new(0));
+        let calls: Arc<Mutex<Vec<(String, Vec<J>, Vec<(String, String)>)>>> = Arc::new(Mutex::new(vec![]));
+        let polls = Arc::new(AtomicU64::new(0));
         let (c2, p2) = (calls.clone(), polls.clone());
-        let mut call = move |body: &J, args: &[J], sec: &[(String, String)]| -> Result<J> {
+        let call = move |body: &J, args: &[J], sec: &[(String, String)]| -> Result<J> {
             let w = which(body);
-            c2.borrow_mut().push((w.clone(), args.to_vec(), sec.to_vec()));
+            c2.lock().unwrap().push((w.clone(), args.to_vec(), sec.to_vec()));
             Ok(match w.as_str() {
                 "create" => http(200, r#"{"selfLink":"https://x/db"}"#),
                 "get" => {
-                    *p2.borrow_mut() += 1;
-                    if *p2.borrow() < 3 { http(200, r#"{"state":"PENDING_CREATE"}"#) } else { http(200, r#"{"state":"RUNNABLE"}"#) }
+                    if p2.fetch_add(1, Ordering::SeqCst) + 1 < 3 { http(200, r#"{"state":"PENDING_CREATE"}"#) } else { http(200, r#"{"state":"RUNNABLE"}"#) }
                 }
                 _ => http(200, "{}"),
             })
         };
-        let slept = Rc::new(RefCell::new(0u64));
+        let slept = Arc::new(AtomicU64::new(0));
         let s2 = slept.clone();
-        let mut sleep = move |n: u64| *s2.borrow_mut() += n;
-        let mut secret = || "TOPSECRET".to_string();
-        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
+        let sleep = move |n: u64| {
+            s2.fetch_add(n, Ordering::SeqCst);
+        };
+        let secret = || "TOPSECRET".to_string();
+        let w = World::new(&call, &sleep, &secret);
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
         assert!(rep.ok(), "{:?}", rep.steps);
-        assert_eq!(*polls.borrow(), 3);
-        assert_eq!(*slept.borrow(), 10, "two intervals of 5s between three polls");
-        let calls = calls.borrow();
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        assert_eq!(slept.load(Ordering::SeqCst), 10, "two intervals of 5s between three polls");
+        let calls = calls.lock().unwrap();
         let (_, uargs, usec) = calls.iter().find(|(w, _, _)| w == "user").unwrap();
         let body = uargs[1]["value"].as_str().unwrap();
         assert!(body.contains(r#""db":"https://x/db""#), "{body}");
@@ -560,13 +699,11 @@ mod tests {
     #[test]
     fn a_wait_that_never_sees_ready_times_out_by_name_and_stops_the_run() {
         let f = fixture();
-        let mut call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
             Ok(if which(body) == "create" { http(200, r#"{"selfLink":"l"}"#) } else { http(200, r#"{"state":"PENDING_CREATE"}"#) })
         };
-        let mut sleep = |_: u64| {};
-        let mut secret = || "x".to_string();
-        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 12), &f.records, &f.bodies, false, &mut w).unwrap();
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&the_plan(&f, 12), &f.records, &f.bodies, false, &w).unwrap();
         assert!(!rep.ok());
         let fail = rep.first_failure().unwrap();
         assert_eq!(fail.label, "wait/db/db");
@@ -577,11 +714,9 @@ mod tests {
     #[test]
     fn a_failed_call_stops_the_run_and_names_the_step() {
         let f = fixture();
-        let mut call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> { Ok(http(409, r#"{"error":"exists"}"#)) };
-        let mut sleep = |_: u64| {};
-        let mut secret = || "x".to_string();
-        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> { Ok(http(409, r#"{"error":"exists"}"#)) };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
         let fail = rep.first_failure().unwrap();
         assert_eq!(fail.label, "s1/create");
         assert!(fail.detail.contains("409"));
@@ -591,38 +726,224 @@ mod tests {
     #[test]
     fn refuses_unsound_plans_and_plans_with_assumptions_before_any_effect() {
         let f = fixture();
-        let mut touched = false;
-        let mut call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
-            touched = true;
+        let touched = AtomicBool::new(false);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            touched.store(true, Ordering::SeqCst);
             Ok(http(200, "{}"))
         };
-        let mut sleep = |_: u64| {};
-        let mut secret = || "x".to_string();
-        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
         // Drop the wait: the user step's `ready` is then unverifiable.
         let mut p = the_plan(&f, 900);
         p["steps"].as_array_mut().unwrap().remove(1);
         p["waves"] = json!([[0], [1]]);
-        assert!(run_plan(&p, &f.records, &f.bodies, false, &mut w).err().unwrap().to_string().contains("UNVERIFIABLE"));
+        assert!(run_plan(&p, &f.records, &f.bodies, false, &w).err().unwrap().to_string().contains("UNVERIFIABLE"));
         let mut p = the_plan(&f, 900);
         p["assume"] = json!([{ "resource": res("net", "n"), "state": "exists" }]);
-        assert!(run_plan(&p, &f.records, &f.bodies, false, &mut w).err().unwrap().to_string().contains("assumptions"));
-        drop(w);
-        assert!(!touched);
+        assert!(run_plan(&p, &f.records, &f.bodies, false, &w).err().unwrap().to_string().contains("assumptions"));
+        assert!(!touched.load(Ordering::SeqCst));
     }
 
     #[test]
     fn a_missing_output_is_a_named_failure() {
         let f = fixture();
-        let mut call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
             Ok(if which(body) == "create" { json!({ "kind": "int", "value": 200 }) } else { http(200, r#"{"state":"RUNNABLE"}"#) })
         };
-        let mut sleep = |_: u64| {};
-        let mut secret = || "x".to_string();
-        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &mut w).unwrap();
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
         assert!(rep.first_failure().unwrap().detail.starts_with("output-missing"));
     }
+
+    // ------------------------------------------------------------ credentials rejected (401/403)
+
+    #[test]
+    fn a_401_inside_a_wait_fails_at_once_not_at_the_limit() {
+        let f = fixture();
+        let polls = AtomicU64::new(0);
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            if which(body) == "create" {
+                return Ok(http(200, r#"{"selfLink":"l"}"#));
+            }
+            polls.fetch_add(1, Ordering::SeqCst);
+            Ok(http(401, r#"{"error":"unauthenticated"}"#))
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&the_plan(&f, 3600), &f.records, &f.bodies, false, &w).unwrap();
+        let fail = rep.first_failure().unwrap();
+        assert_eq!(fail.label, "wait/db/db");
+        assert!(fail.detail.starts_with("credentials-rejected") && fail.detail.contains("401"), "{}", fail.detail);
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "one poll, not a wait to the limit");
+    }
+
+    #[test]
+    fn a_403_on_an_operation_is_named_credentials_rejected() {
+        let f = fixture();
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> { Ok(http(403, r#"{"error":"forbidden"}"#)) };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
+        let fail = rep.first_failure().unwrap();
+        assert_eq!(fail.label, "s1/create");
+        assert!(fail.detail.starts_with("credentials-rejected") && fail.detail.contains("403"), "{}", fail.detail);
+    }
+
+    // ------------------------------------------------------------ progress events
+
+    #[test]
+    fn every_step_reports_its_start_and_end_as_it_happens() {
+        let f = fixture();
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(if which(body) == "create" { http(200, r#"{"selfLink":"l"}"#) } else { http(200, r#"{"state":"RUNNABLE"}"#) })
+        };
+        let events: Mutex<Vec<(String, &'static str)>> = Mutex::new(vec![]);
+        let hear = |e: &Event| events.lock().unwrap().push((e.label.clone(), e.phase));
+        let mut w = World::new(&call, &quiet_sleep, &fixed_secret);
+        w.event = &hear;
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        let ev = events.lock().unwrap().clone();
+        assert_eq!(
+            ev,
+            vec![
+                ("s1/create".to_string(), "start"),
+                ("s1/create".to_string(), "done"),
+                ("wait/db/db".to_string(), "start"),
+                ("wait/db/db".to_string(), "done"),
+                ("s1/user".to_string(), "start"),
+                ("s1/user".to_string(), "done"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_step_reports_failed_with_its_reason() {
+        let f = fixture();
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> { Ok(http(409, "{}")) };
+        let events: Mutex<Vec<Event>> = Mutex::new(vec![]);
+        let hear = |e: &Event| events.lock().unwrap().push(e.clone());
+        let mut w = World::new(&call, &quiet_sleep, &fixed_secret);
+        w.event = &hear;
+        run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
+        let ev = events.lock().unwrap().clone();
+        assert_eq!(ev.len(), 2, "the later waves never start: {ev:?}");
+        assert_eq!(ev[1].phase, "failed");
+        assert!(ev[1].detail.contains("409"));
+    }
+
+    // ------------------------------------------------------------ interruption
+
+    #[test]
+    fn an_interrupt_during_a_wait_fails_it_and_starts_nothing_later() {
+        let f = fixture();
+        let stop = AtomicBool::new(false);
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(if which(body) == "create" { http(200, r#"{"selfLink":"l"}"#) } else { http(200, r#"{"state":"PENDING_CREATE"}"#) })
+        };
+        // The operator presses Ctrl-C while the wait sleeps.
+        let sleep = |_: u64| stop.store(true, Ordering::SeqCst);
+        let interrupted = || stop.load(Ordering::SeqCst);
+        let mut w = World::new(&call, &sleep, &fixed_secret);
+        w.interrupted = &interrupted;
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
+        assert_eq!(rep.steps[0].status, StepStatus::Done, "the create that ran is recorded as done");
+        assert!(rep.steps[1].detail.starts_with("interrupted"), "{}", rep.steps[1].detail);
+        assert_eq!(rep.steps[2].status, StepStatus::NotStarted);
+    }
+
+    #[test]
+    fn an_interrupt_before_a_wave_starts_nothing() {
+        let f = fixture();
+        let touched = AtomicBool::new(false);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            touched.store(true, Ordering::SeqCst);
+            Ok(http(200, "{}"))
+        };
+        let interrupted = || true;
+        let mut w = World::new(&call, &quiet_sleep, &fixed_secret);
+        w.interrupted = &interrupted;
+        let rep = run_plan(&the_plan(&f, 900), &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.steps.iter().all(|s| s.status == StepStatus::NotStarted));
+        assert!(!touched.load(Ordering::SeqCst));
+    }
+
+    // ------------------------------------------------------------ concurrency
+
+    #[test]
+    fn steps_of_a_wave_run_at_the_same_time_up_to_the_limit() {
+        let f = fixture();
+        let running = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(http(200, "{}"))
+        };
+        let mut w = World::new(&call, &quiet_sleep, &fixed_secret);
+        w.parallel = 2;
+        let rep = run_plan(&wide_plan(&f), &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "two at once, never three");
+        w.parallel = 3;
+        peak.store(0, Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        let rep = run_plan(&wide_plan(&f), &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok());
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert!(t.elapsed() < std::time::Duration::from_millis(400), "three 150 ms calls overlapped: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn concurrent_steps_each_get_their_servings_secret_and_the_init_hook() {
+        let f = fixture();
+        let seen: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
+        let call = |_: &J, _: &[J], sec: &[(String, String)]| -> Result<J> {
+            seen.lock().unwrap().extend(sec.iter().cloned());
+            Ok(http(200, "{}"))
+        };
+        let n = AtomicU64::new(0);
+        let secret = || format!("v{}", n.fetch_add(1, Ordering::SeqCst));
+        let inits = AtomicU64::new(0);
+        let init = || {
+            inits.fetch_add(1, Ordering::SeqCst);
+        };
+        let mut w = World::new(&call, &quiet_sleep, &secret);
+        w.parallel = 3;
+        w.init_thread = &init;
+        let rep = run_plan(&wide_plan(&f), &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok());
+        let mut names: Vec<String> = seen.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["serving-s1", "serving-s2", "serving-s3"]);
+        let mut values: Vec<String> = seen.lock().unwrap().iter().map(|(_, v)| v.clone()).collect();
+        values.sort();
+        values.dedup();
+        assert_eq!(values.len(), 3, "one secret per serving");
+        assert_eq!(inits.load(Ordering::SeqCst), 3, "every worker thread is prepared");
+    }
+
+    #[test]
+    fn a_failure_in_a_concurrent_wave_lets_its_siblings_finish_and_stops_later_waves() {
+        let f = fixture();
+        let mut p = wide_plan(&f);
+        // A fourth step in a later wave that must not start.
+        p["steps"].as_array_mut().unwrap().push(json!({ "label": "s4/create", "target": f.create, "args": [s("proj"), s(r#"{"name":"d"}"#)],
+            "refinements": [{ "kind": "ensures", "resource": res("db", "d"), "state": "exists" }] }));
+        p["waves"] = json!([[0, 1, 2], [3]]);
+        let call = |_: &J, args: &[J], _: &[(String, String)]| -> Result<J> {
+            let body = args[1]["value"].as_str().unwrap_or("");
+            Ok(if body.contains(r#""name":"b""#) { http(400, "{}") } else { http(200, "{}") })
+        };
+        let mut w = World::new(&call, &quiet_sleep, &fixed_secret);
+        w.parallel = 3;
+        let rep = run_plan(&p, &f.records, &f.bodies, false, &w).unwrap();
+        assert_eq!(rep.steps[0].status, StepStatus::Done);
+        assert!(matches!(rep.steps[1].status, StepStatus::Failed(_)));
+        assert_eq!(rep.steps[2].status, StepStatus::Done);
+        assert_eq!(rep.steps[3].status, StepStatus::NotStarted);
+    }
+
+    // ------------------------------------------------------------ prechecks
 
     /// One create step with a pre-check on db(db): probe `get`, which must show tier = small.
     fn precheck_plan(f: &Fixture) -> J {
@@ -637,19 +958,15 @@ mod tests {
     }
 
     fn run_precheck(f: &Fixture, get_answer: J) -> (RunReport, Vec<String>) {
-        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![]));
-        let c2 = calls.clone();
-        let mut call = move |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+        let calls: Mutex<Vec<String>> = Mutex::new(vec![]);
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
             let w = which(body);
-            c2.borrow_mut().push(w.clone());
+            calls.lock().unwrap().push(w.clone());
             Ok(if w == "get" { get_answer.clone() } else { http(200, r#"{"selfLink":"https://x/new"}"#) })
         };
-        let mut sleep = |_: u64| {};
-        let mut secret = || "x".to_string();
-        let mut w = World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-        let rep = run_plan(&precheck_plan(f), &f.records, &f.bodies, false, &mut w).unwrap();
-        drop(w);
-        let c = calls.borrow().clone();
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&precheck_plan(f), &f.records, &f.bodies, false, &w).unwrap();
+        let c = calls.lock().unwrap().clone();
         (rep, c)
     }
 
@@ -685,8 +1002,16 @@ mod tests {
     #[test]
     fn precheck_unobservable_stops_by_name() {
         let f = fixture();
-        let (rep, _) = run_precheck(&f, http(403, r#"{"error":"forbidden"}"#));
+        let (rep, _) = run_precheck(&f, http(500, r#"{"error":"backend"}"#));
         assert!(rep.first_failure().unwrap().detail.starts_with("precheck-unobservable"));
+    }
+
+    #[test]
+    fn precheck_refused_credentials_stop_as_credentials_rejected() {
+        let f = fixture();
+        let (rep, calls) = run_precheck(&f, http(403, r#"{"error":"forbidden"}"#));
+        assert!(rep.first_failure().unwrap().detail.starts_with("credentials-rejected"));
+        assert_eq!(calls, vec!["get".to_string()]);
     }
 
     #[test]
