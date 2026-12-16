@@ -250,11 +250,17 @@ fn finish(o: command::Outcome, w: &WorldArgs, stem: &str) -> Result<()> {
     for l in &o.lines {
         println!("{l}");
     }
-    if o.receipt.is_null() {
-        return Ok(()); // a dry run: nothing ran, nothing to publish
-    }
     // File names carry a short prefix of the record's own address, so reruns never overwrite.
     let short = |v: &serde_json::Value| v["hash"].as_str().and_then(|h| h.split_once('_')).map(|(_, x)| x[..8].to_string()).unwrap_or_default();
+    if o.receipt.is_null() {
+        // A dry run: nothing ran and there is no receipt; the checked plan is kept for review.
+        if o.plan.get("steps").is_some() {
+            let name = format!("plan-{stem}-{}.json", short(&o.plan));
+            publish(&w.records, &name, &o.plan)?;
+            println!("plan       {} -> {}", o.plan["hash"].as_str().unwrap_or(""), w.records.join(name).display());
+        }
+        return Ok(());
+    }
     if o.plan.get("steps").is_some() {
         publish(&w.records, &format!("plan-{stem}-{}.json", short(&o.plan)), &o.plan)?;
     }

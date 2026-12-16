@@ -254,7 +254,13 @@ pub fn document_of(result: &J) -> Option<J> {
         Some("variant") if result.get("tag").and_then(|t| t.as_str()) == Some("Just") => {
             let p = result.get("payload")?;
             match p.get("kind").and_then(|k| k.as_str()) {
-                Some("string") => serde_json::from_str(p.get("value")?.as_str()?).ok(),
+                // A JSON body as a string, or one field's value (a commons `get<field>` record's
+                // `Maybe string`): then that value is the document, read with an empty path.
+                Some("string") => {
+                    let t = p.get("value")?.as_str()?;
+                    Some(serde_json::from_str(t).unwrap_or_else(|_| J::String(t.to_string())))
+                }
+                Some("bool") | Some("int") | Some("nat") => p.get("value").cloned(),
                 _ => crate::interp::value_to_plain_json(p),
             }
         }

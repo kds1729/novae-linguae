@@ -332,6 +332,15 @@ struct Expander<'a> {
     source: Source<'a>,
 }
 
+/// A scalar value as text, for a `concat` part.
+fn scalar_string(v: &J) -> Result<String> {
+    Ok(match v.get("kind").and_then(|k| k.as_str()) {
+        Some("string") => st(v, "value"),
+        Some("int") | Some("nat") | Some("bool") => v["value"].to_string(),
+        _ => bail!("a concat part must be a scalar, got {:?}", v.get("kind")),
+    })
+}
+
 fn plain(v: &J) -> Result<J> {
     Ok(match v.get("kind").and_then(|k| k.as_str()) {
         Some("string") => json!(st(v, "value")),
@@ -400,6 +409,18 @@ impl<'a> Expander<'a> {
                         .ok_or_else(|| anyhow!("binding-unresolved({sid}): the receipt records no {}.{}", st(b, "operation"), st(b, "output")))?,
                 ),
             },
+            // Text joined from parts (2026-12-15): references a cloud API wants as one string,
+            // `global/networks/<name>`, built from names and literals. Grounds when every part does.
+            Some("concat") => {
+                let mut text = String::new();
+                for part in arr(b, "parts") {
+                    match self.ground(sid, &part)? {
+                        Some(v) => text.push_str(&scalar_string(&v)?),
+                        None => return Ok(None),
+                    }
+                }
+                Some(sv(&text))
+            }
             Some("record") => {
                 let mut fields = Vec::new();
                 let m = b.get("fields").and_then(|f| f.as_object()).cloned().unwrap_or_default();
@@ -413,6 +434,19 @@ impl<'a> Expander<'a> {
             }
             other => bail!("binding kind {other:?} cannot ground here"),
         })
+    }
+
+    /// A `concat` with a kitchen-time part, as a template: grounded parts as text, the rest as
+    /// `{{<label>.<output>}}` placeholders the kitchen fills.
+    fn concat_template(&self, sid: &str, b: &J) -> Result<String> {
+        let mut text = String::new();
+        for part in arr(b, "parts") {
+            match self.ground(sid, &part)? {
+                Some(v) => text.push_str(&scalar_string(&v)?),
+                None => text.push_str(&format!("{{{{{}}}}}", self.later_ref(sid, &part)?)),
+            }
+        }
+        Ok(text)
     }
 
     /// `<label>.<output>` for a binding known only at kitchen time.
@@ -438,6 +472,10 @@ impl<'a> Expander<'a> {
             }
             Some("json-list") => J::Array(arr(b, "items").iter().map(|x| self.render_json(sid, x)).collect::<Result<_>>()?),
             Some("secret") => json!("{{secret}}"),
+            Some("concat") => match self.ground(sid, b)? {
+                Some(v) => plain(&v)?,
+                None => json!(self.concat_template(sid, b)?),
+            },
             _ => match self.ground(sid, b)? {
                 Some(v) => plain(&v)?,
                 None => json!(format!("{{{{{}}}}}", self.later_ref(sid, b)?)),
@@ -456,6 +494,10 @@ impl<'a> Expander<'a> {
                 }
             }
             Some("secret") => json!({ "kind": "variant", "tag": "Secret" }),
+            Some("concat") => match self.ground(sid, b)? {
+                Some(v) => v,
+                None => json!({ "kind": "variant", "tag": "LaterJson", "payload": sv(&self.concat_template(sid, b)?) }),
+            },
             _ => match self.ground(sid, b)? {
                 Some(v) => v,
                 None => json!({ "kind": "variant", "tag": "Later", "payload": sv(&self.later_ref(sid, b)?) }),
@@ -1057,8 +1099,26 @@ pub fn audit(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<(Vec<St
     for rs in arr(k, "servings") {
         let sid = st(&rs, "id");
         let decls = ex.readiness(&sid)?;
+        // Classes the recipe retires. A resource it never retires (an enabled service API, which
+        // scrub deliberately leaves on) is kept by design, not a leftover (2026-12-15).
+        let retired: Vec<String> = servs
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| {
+                arr(&s.recipe, "retire")
+                    .iter()
+                    .flat_map(|r| arr(r, "refinements"))
+                    .filter(|r| st(r, "kind") == "ensures" && st(r, "state") == "absent")
+                    .map(|r| r.pointer("/resource/class").and_then(|c| c.as_str()).unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         for r in arr(&rs, "resources") {
             let g = ground(&json!({ "class": r["class"], "key": arr(&r, "key").iter().map(|v| json!({ "kind": "lit", "value": v })).collect::<Vec<_>>() }), &[], &[])?;
+            if !retired.contains(&g.class) {
+                lines.push(format!("audit     {}  kept by design (its recipe never retires a `{}`)", g.render(), g.class));
+                continue;
+            }
             let Some(decl) = decl_for(&decls, &g.class, Some(&sid)) else {
                 lines.push(format!("audit     {}  ? no probe declared — not observable", g.render()));
                 leftovers.push(format!("{} (unobservable)", g.render()));
