@@ -564,6 +564,11 @@ impl<'a> Expander<'a> {
             .map(|r| {
                 let args = arr(r, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
                 let mut d = json!({ "class": r["class"], "serving": sid, "probe": r["probe"], "args": args, "ready_when": r["ready_when"], "limit_seconds": r["limit_seconds"] });
+                // A `ready_when` naming the resource (2026-12-16): its `equals` is a binding,
+                // grounded like the probe's args (key parts stay for the planner).
+                if let Some(eq) = r.pointer("/ready_when/equals").filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("concat")) {
+                    d["ready_when"]["equals"] = self.readiness_arg(sid, eq)?;
+                }
                 if let Some(i) = r.get("interval_seconds") {
                     d["interval_seconds"] = i.clone();
                 }
@@ -674,9 +679,14 @@ fn observe_unsettled(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<
     let probe = st(decl, "probe");
     let (rec, body) = lib_body(lib, &probe, "probe")?;
     let args = arr(decl, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
+    let equals = decl.pointer("/ready_when/equals").map(|e| planner::key_arg(e, key)).transpose()?;
     let readiness = decl.get("ready_when").map(|rw| Readiness {
         path: arr(rw, "path").iter().map(|p| p.as_str().map(String::from).unwrap_or_else(|| p.to_string())).collect(),
-        equals: rw.get("equals").and_then(|e| e.get("value")).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+        equals: equals
+            .as_ref()
+            .and_then(|e| e.get("value"))
+            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+            .unwrap_or_default(),
     });
     let r = call(body, &args, &[])?;
     if let Some(s) = kitchen::auth_rejected(&r) {

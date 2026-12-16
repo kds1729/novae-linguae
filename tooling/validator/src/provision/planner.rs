@@ -211,6 +211,9 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
     });
     if until == "ready" {
         w["ready_when"] = decl.get("ready_when").cloned().ok_or_else(|| anyhow!("readiness of `{}` has no ready_when", g.class))?;
+        if let Some(eq) = decl.pointer("/ready_when/equals") {
+            w["ready_when"]["equals"] = key_arg(eq, &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): ready_when: {e}", g.class, g.render()))?;
+        }
         if let Some(d) = document_for(decl, g)? {
             w["document"] = d;
         }
@@ -513,6 +516,18 @@ mod tests {
         // A key part beyond the resource's key is a named failure, not a guess.
         let bad = json!({ "kind": "concat", "parts": [s("x/"), { "kind": "resource-key", "index": 3 }] });
         assert!(key_arg(&bad, &[s("vpc")]).err().unwrap().to_string().contains("key part 3"));
+    }
+
+    #[test]
+    fn a_ready_when_naming_the_resource_grounds_per_resource() {
+        let mut rd = readiness("topic");
+        rd["ready_when"] = json!({ "path": ["name"], "equals": { "kind": "concat", "parts": [s("projects/p/topics/"), { "kind": "resource-key", "index": 0 }] } });
+        let steps = vec![
+            step("s1/t", vec![], vec![r("ensures", "topic", "events", "exists")]),
+            step("s1/sub", vec![], vec![r("requires", "topic", "events", "ready")]),
+        ];
+        let p = plan(&input(steps, vec![rd])).unwrap();
+        assert_eq!(p.plan["steps"][1]["ready_when"]["equals"], s("projects/p/topics/events"));
     }
 
     #[test]
