@@ -492,6 +492,46 @@
                 },
                 "description": "Where the resource's document is read for `ready_when` (added 2026-12-15, gcp-provisioning-poc): `probe` decides exists/absent, the document decides ready. Held to the probe's rules (resolves, arity, literal arguments)."
               },
+              "settled": {
+                "type": "object",
+                "required": [
+                  "target",
+                  "args",
+                  "absent"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "pattern": "^fn_[0-9a-f]{64}$"
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "kind"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "absent": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": [
+                        "string",
+                        "integer"
+                      ]
+                    }
+                  }
+                },
+                "description": "No work still running against the resource (added 2026-12-16, gcp-provisioning-poc): a wait until ready reaches ready only when `absent` is missing from this read's document; a read answering nothing is not settled. Held to the probe's rules, and its record must declare only `net.read`."
+              },
               "exists_when": {
                 "type": "object",
                 "required": [

@@ -533,26 +533,49 @@ impl<'a> Expander<'a> {
         Ok(out)
     }
 
+    /// A readiness argument: a `resource-key` stays for the planner to fill per resource, and so
+    /// does a `concat` holding one (2026-12-16), with its other parts grounded now; anything else
+    /// is an ordinary argument.
+    fn readiness_arg(&self, sid: &str, b: &J) -> Result<J> {
+        let is_key = |p: &J| p.get("kind").and_then(|k| k.as_str()) == Some("resource-key");
+        match b.get("kind").and_then(|k| k.as_str()) {
+            Some("resource-key") => Ok(b.clone()),
+            Some("concat") if arr(b, "parts").iter().any(is_key) => {
+                let parts = arr(b, "parts")
+                    .iter()
+                    .map(|p| {
+                        if is_key(p) {
+                            Ok(p.clone())
+                        } else {
+                            self.ground(sid, p)?.ok_or_else(|| anyhow!("readiness-concat({sid}): a part beside the resource key is known only at kitchen time"))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({ "kind": "concat", "parts": parts }))
+            }
+            _ => self.arg(sid, b),
+        }
+    }
+
     fn readiness(&self, sid: &str) -> Result<Vec<J>> {
         let s = self.serving(sid)?;
         arr(&s.recipe, "readiness")
             .iter()
             .map(|r| {
-                let args = arr(r, "args")
-                    .iter()
-                    .map(|b| if b.get("kind").and_then(|k| k.as_str()) == Some("resource-key") { Ok(b.clone()) } else { self.arg(sid, b) })
-                    .collect::<Result<Vec<_>>>()?;
+                let args = arr(r, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
                 let mut d = json!({ "class": r["class"], "serving": sid, "probe": r["probe"], "args": args, "ready_when": r["ready_when"], "limit_seconds": r["limit_seconds"] });
                 if let Some(i) = r.get("interval_seconds") {
                     d["interval_seconds"] = i.clone();
                 }
                 // The resource's document read and the listing path (2026-12-15), grounded like the probe.
                 if let Some(doc) = r.get("document") {
-                    let dargs = arr(doc, "args")
-                        .iter()
-                        .map(|b| if b.get("kind").and_then(|k| k.as_str()) == Some("resource-key") { Ok(b.clone()) } else { self.arg(sid, b) })
-                        .collect::<Result<Vec<_>>>()?;
+                    let dargs = arr(doc, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
                     d["document"] = json!({ "probe": doc["probe"], "args": dargs });
+                }
+                // The settled read (2026-12-16): no work still running against the resource.
+                if let Some(s) = r.get("settled") {
+                    let sargs = arr(s, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
+                    d["settled"] = json!({ "probe": s["probe"], "args": sargs, "absent": s["absent"] });
                 }
                 if let Some(e) = r.get("exists_when") {
                     d["exists_when"] = e.clone();
@@ -624,20 +647,33 @@ type Call<'a> = dyn Fn(&J, &[J], &[(String, String)]) -> Result<J> + Sync + 'a;
 
 /// Observe one resource through its class's readiness declaration (a probe with the resource's
 /// key substituted). Returns the observed state, or `None` when the answer is not a world fact.
+/// With a settled read (2026-12-16), a resource that reads ready while work still runs against it
+/// is observed `exists`.
 fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(i64, Option<&'static str>)> {
+    let (status, seen) = observe_unsettled(lib, decl, key, call)?;
+    if let (Some("ready"), Some(s)) = (seen, decl.get("settled")) {
+        let (_, sbody) = lib_body(lib, &st(s, "probe"), "settled read")?;
+        let sargs = arr(s, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
+        let absent = arr(s, "absent");
+        let settled = crate::plan::document_of(&call(sbody, &sargs, &[])?).is_some_and(|d| !crate::plan::path_present(&d, &absent));
+        if !settled {
+            return Ok((status, Some("exists")));
+        }
+    }
+    Ok((status, seen))
+}
+
+/// A record and its body from the run's records directory.
+fn lib_body<'a>(lib: &'a Library, name: &str, what: &str) -> Result<(&'a J, &'a J)> {
+    let rec = lib.fns.get(name).ok_or_else(|| anyhow!("{what} {name} not in the records directory"))?;
+    let body = rec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("{what} {name}: body missing"))?;
+    Ok((rec, body))
+}
+
+fn observe_unsettled(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(i64, Option<&'static str>)> {
     let probe = st(decl, "probe");
-    let rec = lib.fns.get(&probe).ok_or_else(|| anyhow!("probe {probe} not in the records directory"))?;
-    let body = rec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("probe {probe}: body missing"))?;
-    let args = arr(decl, "args")
-        .iter()
-        .map(|a| {
-            if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                key.get(a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize).cloned().ok_or_else(|| anyhow!("probe key part out of range"))
-            } else {
-                Ok(a.clone())
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (rec, body) = lib_body(lib, &probe, "probe")?;
+    let args = arr(decl, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
     let readiness = decl.get("ready_when").map(|rw| Readiness {
         path: arr(rw, "path").iter().map(|p| p.as_str().map(String::from).unwrap_or_else(|| p.to_string())).collect(),
         equals: rw.get("equals").and_then(|e| e.get("value")).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
@@ -651,19 +687,8 @@ fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(
     let (status, seen) = observe_with(&r, readiness.as_ref(), exists_when.as_deref())?;
     // Readiness read from the resource's document, when the class declares one (2026-12-15).
     if let (Some("exists"), Some(doc), Some(rd)) = (seen, decl.get("document"), readiness.as_ref()) {
-        let dname = st(doc, "probe");
-        let drec = lib.fns.get(&dname).ok_or_else(|| anyhow!("document probe {dname} not in the records directory"))?;
-        let dbody = drec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("document probe {dname}: body missing"))?;
-        let dargs = arr(doc, "args")
-            .iter()
-            .map(|a| {
-                if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                    key.get(a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize).cloned().ok_or_else(|| anyhow!("document key part out of range"))
-                } else {
-                    Ok(a.clone())
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (_, dbody) = lib_body(lib, &st(doc, "probe"), "document probe")?;
+        let dargs = arr(doc, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
         if let Some(d) = crate::plan::document_of(&call(dbody, &dargs, &[])?) {
             if rd.holds(&d.to_string()) {
                 return Ok((status, Some("ready")));
@@ -1175,6 +1200,51 @@ mod tests {
         c["signature"] = json!("sig");
         assert_eq!(address_of("patt", &a).unwrap(), address_of("patt", &c).unwrap());
         assert_ne!(address_of("dish", &a).unwrap(), address_of("dish", &c).unwrap(), "unsigned kinds hash their signature field");
+    }
+
+    /// One serving `s1` with name `network` = `vpc` and placement `project` = `p1`.
+    fn one_serving() -> Serving {
+        Serving {
+            id: "s1".into(), dish_addr: String::new(), recipe_addr: String::new(), dish: J::Null, recipe: J::Null,
+            names: BTreeMap::from([("network".to_string(), "vpc".to_string())]), derived: BTreeMap::new(),
+            placement: json!({ "project": "p1" }),
+        }
+    }
+    fn lit(v: &str) -> J {
+        json!({ "kind": "lit", "value": sv(v) })
+    }
+    fn input(n: &str) -> J {
+        json!({ "kind": "input", "name": n })
+    }
+
+    #[test]
+    fn a_concat_grounds_from_its_parts_and_waits_for_a_kitchen_time_one() {
+        let s = one_serving();
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Plan };
+        let c = json!({ "kind": "concat", "parts": [lit("projects/"), input("project"), lit("/global/networks/"), input("network")] });
+        assert_eq!(x.ground("s1", &c).unwrap(), Some(sv("projects/p1/global/networks/vpc")));
+        assert_eq!(x.arg("s1", &c).unwrap(), sv("projects/p1/global/networks/vpc"));
+        // A part known only at kitchen time: no ground value, and the argument is a template.
+        let later = json!({ "kind": "concat", "parts": [lit("x/"), { "kind": "operation-output", "operation": "net-insert", "output": "link" }] });
+        assert_eq!(x.ground("s1", &later).unwrap(), None);
+        assert_eq!(x.arg("s1", &later).unwrap(), json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("x/{{s1/net-insert.link}}") }));
+    }
+
+    #[test]
+    fn a_readiness_concat_keeps_its_resource_key_and_grounds_the_rest() {
+        let s = one_serving();
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Plan };
+        let key = json!({ "kind": "resource-key", "index": 0 });
+        let c = json!({ "kind": "concat", "parts": [lit("projects/"), input("project"), lit("/global/networks/"), key] });
+        assert_eq!(
+            x.readiness_arg("s1", &c).unwrap(),
+            json!({ "kind": "concat", "parts": [sv("projects/"), sv("p1"), sv("/global/networks/"), key] })
+        );
+        // Then grounded per resource.
+        assert_eq!(planner::key_arg(&x.readiness_arg("s1", &c).unwrap(), &[sv("vpc")]).unwrap(), sv("projects/p1/global/networks/vpc"));
+        // Beside the key, a kitchen-time part cannot be waited on.
+        let later = json!({ "kind": "concat", "parts": [key, { "kind": "operation-output", "operation": "o", "output": "x" }] });
+        assert!(x.readiness_arg("s1", &later).err().unwrap().to_string().starts_with("readiness-concat"));
     }
 
     #[test]

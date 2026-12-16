@@ -473,16 +473,34 @@ fn step_contract(
         if until == "ready" && step.get("ready_when").is_none() {
             return Err(anyhow!("wait step {n}: a wait until ready needs `ready_when` (which field means usable)"));
         }
-        // The resource's document, read for `ready_when` (2026-12-15): held to the probe's rules.
-        if let Some(doc) = step.get("document") {
-            let dt = doc.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("wait step {n}: document has no target"))?;
-            let (dname, dparams, _) = resolve(dt, "document ")?;
-            let dargs = doc.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        // The resource's document, read for `ready_when` (2026-12-15), and the settled read
+        // (2026-12-16): each held to the probe's rules.
+        let read = |what: &str, d: &J| -> Result<J> {
+            let dt = d.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("wait step {n}: {what} has no target"))?;
+            let (dname, dparams, drec) = resolve(dt, &format!("{what} "))?;
+            let dargs = d.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
             if dparams.len() != dargs.len() {
-                return Err(anyhow!("wait step {n}: document {dname} takes {} argument(s), the step supplies {}", dparams.len(), dargs.len()));
+                return Err(anyhow!("wait step {n}: {what} {dname} takes {} argument(s), the step supplies {}", dparams.len(), dargs.len()));
             }
             if let Some(a) = dargs.iter().find(|a| run_time_tag(a).is_some()) {
-                return Err(anyhow!("wait step {n}: document argument {a} is known only at run time — a wait's document read must be literal"));
+                return Err(anyhow!("wait step {n}: {what} argument {a} is known only at run time — a wait's {what} must be literal"));
+            }
+            Ok(drec)
+        };
+        if let Some(doc) = step.get("document") {
+            read("document", doc)?;
+        }
+        if let Some(s) = step.get("settled") {
+            if until != "ready" {
+                return Err(anyhow!("wait step {n}: a settled read belongs to a wait until ready"));
+            }
+            let srec = read("settled read", s)?;
+            let effects: Vec<&str> = srec.pointer("/signature/effects").and_then(|e| e.as_array()).map(|e| e.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            if effects.iter().any(|e| *e != "net.read") {
+                return Err(anyhow!("wait step {n}: a settled read must only read, its record declares effects {effects:?}"));
+            }
+            if s.get("absent").and_then(|a| a.as_array()).is_none_or(|a| a.is_empty()) {
+                return Err(anyhow!("wait step {n}: a settled read needs `absent` (the path present while work still runs)"));
             }
         }
         let interval = positive_int(step, "interval_seconds", n)?;

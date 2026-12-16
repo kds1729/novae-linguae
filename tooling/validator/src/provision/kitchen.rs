@@ -580,6 +580,17 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
                 }
             }
         }
+        // The settled read (2026-12-16): a resource that reads ready while work still runs
+        // against it (a Compute Engine network during its insert) is not ready yet. A read that
+        // answers nothing is not settled.
+        if until == "ready" && observed == Some("ready") {
+            if let Some(s) = step.get("settled") {
+                let absent: Vec<J> = s.get("absent").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+                if !read_document(s, l, records, bodies, world)?.is_some_and(|doc| !crate::plan::path_present(&doc, &absent)) {
+                    observed = Some("exists");
+                }
+            }
+        }
         let reached = match until {
             "ready" => observed == Some("ready"),
             "absent" => observed == Some("absent"),
@@ -621,6 +632,10 @@ mod tests {
     /// Records whose bodies are `lambda(p0..pn) -> var name` — the test's `call` dispatches on the
     /// body's returned var to know which operation ran.
     fn op(name: &str, n: usize, records: &mut HashMap<String, J>, bodies: &mut HashMap<String, J>) -> String {
+        op_with(name, n, "net.write", records, bodies)
+    }
+    /// The same, declaring `effect` (a settled read must declare only `net.read`).
+    fn op_with(name: &str, n: usize, effect: &str, records: &mut HashMap<String, J>, bodies: &mut HashMap<String, J>) -> String {
         let params: Vec<J> = (0..n).map(|i| json!({ "name": format!("p{i}") })).collect();
         let body = json!({ "kind": "lambda", "params": params, "body": { "kind": "var", "name": name } });
         let bh = crate::hash_artifact_with_kind(&body, crate::ArtifactKind::BodyExpression).unwrap();
@@ -628,7 +643,7 @@ mod tests {
             "schema_version": "0.2.0", "hash": "fn_".to_string() + &"0".repeat(64), "name_hints": [name],
             "signature": { "type": { "kind": "fn", "params": (0..n).map(|_| json!({ "kind": "builtin", "name": "string" })).collect::<Vec<_>>(),
                                      "result": { "kind": "builtin", "name": "int" } },
-                           "refinements": [], "effects": ["net.write"], "capabilities": [], "terminates": "always" },
+                           "refinements": [], "effects": [effect], "capabilities": [], "terminates": "always" },
             "examples": [], "intent_tags": [], "derived_from": J::Null, "supersedes": J::Null, "body_hash": bh });
         let h = crate::hash_artifact_with_kind(&rec, crate::ArtifactKind::FunctionRecord).unwrap();
         rec["hash"] = json!(h.clone());
@@ -1141,6 +1156,79 @@ mod tests {
         let rep = run_plan(&plan, &f.records, &f.bodies, false, &w).unwrap();
         assert!(rep.ok(), "{:?}", rep.steps);
         assert_eq!(polls.load(Ordering::SeqCst), 2, "absent once the listing no longer shows it");
+    }
+
+    // ------------------------------------------------------------ settled reads (2026-12-16)
+
+    /// The document-readiness plan with a settled read: ready only when `items` is absent from
+    /// the operations list.
+    fn settled_plan(f: &mut Fixture, limit: i64, effect: &str) -> J {
+        let body = op("body", 1, &mut f.records, &mut f.bodies);
+        let ops = op_with("ops", 1, effect, &mut f.records, &mut f.bodies);
+        let mut p = the_plan(f, limit);
+        p["steps"][1]["document"] = json!({ "target": body, "args": [s("db")] });
+        p["steps"][1]["settled"] = json!({ "target": ops, "args": [s("targetLink = \"https://x/db\" AND status != DONE")], "absent": ["items"] });
+        p["steps"][0].as_object_mut().unwrap().remove("outputs");
+        p["steps"][2]["args"][1] = json!({ "kind": "variant", "tag": "LaterJson", "payload": s(r#"{"password":"{{secret}}"}"#) });
+        p
+    }
+
+    #[test]
+    fn a_wait_stays_short_of_ready_while_work_still_runs_against_the_resource() {
+        let mut f = fixture();
+        let p = settled_plan(&mut f, 900, "net.read");
+        let reads = AtomicU64::new(0);
+        let call = |b: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(b).as_str() {
+                // The document reads ready at once, as a Compute Engine network does mid-insert.
+                "body" => just_doc(&[("state", "RUNNABLE")]),
+                "ops" => {
+                    if reads.fetch_add(1, Ordering::SeqCst) < 2 {
+                        json!({ "kind": "variant", "tag": "Just", "payload": s(r#"{"items":[{"status":"RUNNING"}]}"#) })
+                    } else {
+                        json!({ "kind": "variant", "tag": "Just", "payload": s("{}") })
+                    }
+                }
+                _ => int(200),
+            })
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&p, &f.records, &f.bodies, false, &w).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(reads.load(Ordering::SeqCst), 3, "ready on the third operations read, when `items` is gone");
+        assert!(rep.steps[1].detail.contains("after 3 poll(s)"), "{}", rep.steps[1].detail);
+    }
+
+    #[test]
+    fn a_settled_read_answering_none_is_not_settled() {
+        let mut f = fixture();
+        let p = settled_plan(&mut f, 12, "net.read");
+        let call = |b: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(b).as_str() {
+                "body" => just_doc(&[("state", "RUNNABLE")]),
+                "ops" => nothing(),
+                _ => int(200),
+            })
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let rep = run_plan(&p, &f.records, &f.bodies, false, &w).unwrap();
+        let fail = rep.first_failure().unwrap();
+        assert!(fail.detail.starts_with("wait-timeout") && fail.detail.contains("observed exists"), "{}", fail.detail);
+    }
+
+    #[test]
+    fn the_check_refuses_a_settled_read_that_writes_or_names_no_path() {
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> { Ok(int(200)) };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        let mut f = fixture();
+        let p = settled_plan(&mut f, 900, "net.write");
+        let e = run_plan(&p, &f.records, &f.bodies, false, &w).err().unwrap().to_string();
+        assert!(e.contains("a settled read must only read"), "{e}");
+        let mut f = fixture();
+        let mut p = settled_plan(&mut f, 900, "net.read");
+        p["steps"][1]["settled"]["absent"] = json!([]);
+        let e = run_plan(&p, &f.records, &f.bodies, false, &w).err().unwrap().to_string();
+        assert!(e.contains("needs `absent`"), "{e}");
     }
 
     #[test]

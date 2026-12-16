@@ -148,16 +148,42 @@ fn readiness_for<'a>(decls: &'a [J], class: &str, serving: &str) -> Option<&'a J
 
 /// A readiness declaration's probe arguments with `resource-key` parts filled from `g`'s key.
 pub(crate) fn key_args(args: &[J], g: &Ground) -> Result<Vec<J>> {
-    args.iter()
-        .map(|a| {
-            if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                g.key.get(i).cloned().ok_or_else(|| anyhow!("readiness of `{}` reads key part {i}, but {} has {}", g.class, g.render(), g.key.len()))
-            } else {
-                Ok(a.clone())
+    args.iter().map(|a| key_arg(a, &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): {e}", g.class, g.render()))).collect()
+}
+
+/// One readiness argument for a resource with key `key`: a `resource-key` is that key part; a
+/// `concat` holding key parts (2026-12-16: an operations-list filter naming the resource) is
+/// joined into one string; anything else is already ground.
+pub(crate) fn key_arg(a: &J, key: &[J]) -> Result<J> {
+    match a.get("kind").and_then(|k| k.as_str()) {
+        Some("resource-key") => {
+            let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            key.get(i).cloned().ok_or_else(|| anyhow!("reads key part {i}, but the key has {}", key.len()))
+        }
+        Some("concat") => {
+            let mut text = String::new();
+            for p in a.get("parts").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
+                let v = key_arg(&p, key)?;
+                match v.get("value") {
+                    Some(J::String(s)) => text.push_str(s),
+                    Some(x @ (J::Number(_) | J::Bool(_))) => text.push_str(&x.to_string()),
+                    _ => return Err(anyhow!("a concat part must be a scalar, got {v}")),
+                }
             }
-        })
-        .collect()
+            Ok(json!({ "kind": "string", "value": text }))
+        }
+        _ => Ok(a.clone()),
+    }
+}
+
+/// A declaration's settled read (2026-12-16), grounded for `g`: `{target, args, absent}`, if
+/// declared. The resource is ready only while `absent` is missing from this read's document
+/// (no operation still running against it).
+pub(crate) fn settled_for(decl: &J, g: &Ground) -> Result<Option<J>> {
+    let Some(s) = decl.get("settled") else { return Ok(None) };
+    let target = s.get("probe").or_else(|| s.get("target")).cloned().unwrap_or(J::Null);
+    let args = key_args(&s.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default(), g)?;
+    Ok(Some(json!({ "target": target, "args": args, "absent": s.get("absent").cloned().unwrap_or(J::Null) })))
 }
 
 /// A declaration's document read (2026-12-15), grounded for `g`: `{target, args}`, if declared.
@@ -183,6 +209,9 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
         w["ready_when"] = decl.get("ready_when").cloned().ok_or_else(|| anyhow!("readiness of `{}` has no ready_when", g.class))?;
         if let Some(d) = document_for(decl, g)? {
             w["document"] = d;
+        }
+        if let Some(s) = settled_for(decl, g)? {
+            w["settled"] = s;
         }
     }
     if let Some(e) = decl.get("exists_when") {
@@ -439,6 +468,27 @@ mod tests {
         assert_eq!(w["probe"]["args"][1], s("db"), "resource-key substituted");
         assert_eq!(w["limit_seconds"], 900);
         assert!(p.plan["assume"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_settled_read_with_the_key_inside_a_concat_grounds_per_resource() {
+        let key = json!({ "kind": "resource-key", "index": 0 });
+        let mut rd = readiness("net");
+        rd["settled"] = json!({ "probe": format!("fn_{}", "c".repeat(64)),
+            "args": [s("proj"), { "kind": "concat", "parts": [s("(targetLink = \"https://x/networks/"), key, s("\") AND (status != DONE)")] }],
+            "absent": ["items"] });
+        let steps = vec![
+            step("s1/net", vec![], vec![r("ensures", "net", "vpc", "exists")]),
+            step("s1/subnet", vec![], vec![r("requires", "net", "vpc", "ready")]),
+        ];
+        let p = plan(&input(steps, vec![rd])).unwrap();
+        let w = &p.plan["steps"][1];
+        assert_eq!(w["kind"], "wait");
+        assert_eq!(w["settled"]["args"][1], s("(targetLink = \"https://x/networks/vpc\") AND (status != DONE)"));
+        assert_eq!(w["settled"]["absent"], json!(["items"]));
+        // A key part beyond the resource's key is a named failure, not a guess.
+        let bad = json!({ "kind": "concat", "parts": [s("x/"), { "kind": "resource-key", "index": 3 }] });
+        assert!(key_arg(&bad, &[s("vpc")]).err().unwrap().to_string().contains("key part 3"));
     }
 
     #[test]
