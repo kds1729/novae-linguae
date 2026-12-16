@@ -52,11 +52,12 @@
       "properties": { "kind": { "enum": ["requires", "ensures"] }, "resource": { "$ref": "#/$defs/world_resource" }, "state": { "$ref": "#/$defs/world_state" } },
       "description": "An authored requires/ensures on a recipe step (design/proposals/04-authored-refinements.md): the step's declared contract on the world, verified by test provisioning, consumed by the planner and by check-plan."
     },
-    "placement_kind": { "type": "string", "enum": ["project", "region", "regions", "zone", "dns-zone"] },
+    "placement_kind": { "type": "string", "enum": ["project", "project-number", "region", "regions", "zone", "dns-zone"] },
     "placement": {
       "type": "object", "additionalProperties": false,
       "properties": {
         "project": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "project-number": { "type": "string", "pattern": "^[0-9]{1,20}$", "description": "The project's number, for the APIs that name a project only by number (2026-12-16: servicenetworking's deleteConnection refuses a project ID with 404)." },
         "region": { "type": "string", "minLength": 1, "maxLength": 64 },
         "regions": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
         "zone": { "type": "string", "minLength": 1, "maxLength": 64 },

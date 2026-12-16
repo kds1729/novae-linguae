@@ -43,6 +43,9 @@ enum Commands {
         /// Scrub mode: follow every delete with a wait until absent.
         #[arg(long)]
         wait_absent: bool,
+        /// Provision mode: a final wait until ready after every create no later step waits on.
+        #[arg(long)]
+        wait_ready_all: bool,
         /// Write the plan artifact here (default: print it).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -320,9 +323,9 @@ fn report_json(rep: &kitchen::RunReport) -> serde_json::Value {
 
 fn run() -> Result<()> {
     match Cli::parse().command {
-        Commands::Plan { input, wait_absent, out } => {
+        Commands::Plan { input, wait_absent, wait_ready_all, out } => {
             let v = nl_validator::read_json(&input)?;
-            let planned = planner::plan(&planner::PlanInput::from_json(&v, wait_absent)?)?;
+            let planned = planner::plan(&planner::PlanInput::from_json(&v, wait_absent, wait_ready_all)?)?;
             for l in &planned.lines {
                 eprintln!("{l}");
             }

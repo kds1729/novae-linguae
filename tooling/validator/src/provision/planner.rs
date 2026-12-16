@@ -34,10 +34,14 @@ pub struct PlanInput {
     /// Scrub: follow every delete (an `ensures (g, absent)`) with a wait until absent, and attach
     /// later `requires (g, absent)` to the wait — the observed fact, not the declared one.
     pub wait_absent: bool,
+    /// Provision (2026-12-16): follow every create no later step waits on with a final wait until
+    /// ready, so a run ends only when everything it made is usable (a class with no readiness
+    /// declaration gets none, and the report says so).
+    pub wait_ready_all: bool,
 }
 
 impl PlanInput {
-    pub fn from_json(v: &J, wait_absent: bool) -> Result<PlanInput> {
+    pub fn from_json(v: &J, wait_absent: bool, wait_ready_all: bool) -> Result<PlanInput> {
         let arr = |k: &str| v.get(k).and_then(|x| x.as_array()).cloned().unwrap_or_default();
         let steps = arr("steps");
         if steps.is_empty() {
@@ -54,7 +58,7 @@ impl PlanInput {
                 }
             })
             .collect::<Result<_>>()?;
-        Ok(PlanInput { steps, readiness: arr("readiness"), edges, wait_absent })
+        Ok(PlanInput { steps, readiness: arr("readiness"), edges, wait_absent, wait_ready_all })
     }
 }
 
@@ -345,6 +349,26 @@ pub fn plan(input: &PlanInput) -> Result<Planned> {
         }
     }
 
+    // Provision: a final wait until ready for every create nothing else waits on.
+    if input.wait_ready_all {
+        for (l, (_, ens)) in &contracts {
+            for (g, st) in ens {
+                if st != "exists" || ready_waits.iter().any(|(wg, _)| wg == g) || !ensurers(g, &|s| s == "ready", "").is_empty() {
+                    continue;
+                }
+                let Some(decl) = readiness_for(&input.readiness, &g.class, serving_of(l)) else {
+                    lines.push(format!("nowait {}  after {l} (no readiness declaration for class `{}`)", g.render(), g.class));
+                    continue;
+                };
+                let wl = format!("wait/{}/{}", g.class, render_key(g));
+                nodes.insert(wl.clone(), wait_step(g, "ready", decl, &wl)?);
+                edges.insert((l.clone(), wl.clone()));
+                lines.push(format!("wait   {wl}  after {l} (until ready, final)"));
+                ready_waits.push((g.clone(), wl));
+            }
+        }
+    }
+
     // Data edges from run-time arguments, then soft hints.
     for (l, s) in nodes.clone() {
         for dep in data_dependencies(&s) {
@@ -439,7 +463,7 @@ mod tests {
                 "ready_when": { "path": ["state"], "equals": s("RUNNABLE") }, "limit_seconds": 900 })
     }
     fn input(steps: Vec<J>, readiness: Vec<J>) -> PlanInput {
-        PlanInput { steps, readiness, edges: vec![], wait_absent: false }
+        PlanInput { steps, readiness, edges: vec![], wait_absent: false, wait_ready_all: false }
     }
     fn wave_labels(p: &Planned) -> Vec<Vec<String>> {
         let steps = p.plan["steps"].as_array().unwrap();
@@ -489,6 +513,27 @@ mod tests {
         // A key part beyond the resource's key is a named failure, not a guess.
         let bad = json!({ "kind": "concat", "parts": [s("x/"), { "kind": "resource-key", "index": 3 }] });
         assert!(key_arg(&bad, &[s("vpc")]).err().unwrap().to_string().contains("key part 3"));
+    }
+
+    #[test]
+    fn final_waits_cover_every_create_nothing_else_waits_on() {
+        let steps = vec![
+            step("s1/net", vec![], vec![r("ensures", "net", "vpc", "exists")]),
+            step("s1/subnet", vec![], vec![r("requires", "net", "vpc", "ready"), r("ensures", "net", "sub", "exists")]),
+            step("s1/tag", vec![], vec![r("ensures", "tag", "t", "exists")]),
+        ];
+        // Off: only the required wait.
+        let p = plan(&input(steps.clone(), vec![readiness("net")])).unwrap();
+        assert_eq!(wave_labels(&p), vec![vec!["s1/net".to_string(), "s1/tag".into()], vec!["wait/net/vpc".into()], vec!["s1/subnet".into()]]);
+        // On: the subnet gets a final wait; the network keeps its one wait; `tag` has no declaration.
+        let mut i = input(steps, vec![readiness("net")]);
+        i.wait_ready_all = true;
+        let p = plan(&i).unwrap();
+        assert_eq!(
+            wave_labels(&p),
+            vec![vec!["s1/net".to_string(), "s1/tag".into()], vec!["wait/net/vpc".into()], vec!["s1/subnet".into()], vec!["wait/net/sub".into()]]
+        );
+        assert!(p.lines.iter().any(|l| l.starts_with("nowait") && l.contains("tag")), "{:?}", p.lines);
     }
 
     #[test]

@@ -852,7 +852,7 @@ pub fn provision(lib: &Library, needs_addr: &str, plate_addr: &str, inst_addr: &
             steps.push(step);
         }
     }
-    let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges: vec![], wait_absent: false })?;
+    let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges: vec![], wait_absent: false, wait_ready_all: true })?;
     for l in planned.lines.iter().filter(|l| l.starts_with("wave") || l.starts_with("wait") || l.starts_with("assume")) {
         lines.push(format!("plan      {l}"));
     }
@@ -1050,7 +1050,7 @@ pub fn scrub(lib: &Library, receipt_addr: &str, keep: &[String], env: &mut Env) 
         lines.push("plan      nothing left to delete".into());
         (J::Null, todo.iter().map(|s| (s.clone(), true)).collect())
     } else {
-        let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges, wait_absent: true })?;
+        let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges, wait_absent: true, wait_ready_all: false })?;
         for l in planned.lines.iter().filter(|l| l.starts_with("wave")) {
             lines.push(format!("plan      {l}"));
         }
