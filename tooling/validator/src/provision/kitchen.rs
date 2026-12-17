@@ -458,14 +458,16 @@ fn run_op(
     let mut uses_secret = false;
     let kept: BTreeMap<String, String> = secrets.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(k, _)| k.starts_with("output-")).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut needed = Vec::new();
-    let args = step
+    // Rendered now, used only if the step must call: a step whose resource already stands is
+    // skipped even when an input it would need is unknown this run (a token minted only once).
+    let rendered = step
         .get("args")
         .and_then(|a| a.as_array())
         .cloned()
         .unwrap_or_default()
         .iter()
         .map(|a| render_arg_kept(a, l, outputs, &kept, &mut uses_secret, &mut needed))
-        .collect::<Result<Vec<J>>>()?;
+        .collect::<Result<Vec<J>>>();
     let mut in_force: Vec<(String, String)> = needed.iter().filter_map(|n| kept.get(n).map(|v| (n.clone(), v.clone()))).collect();
     if uses_secret {
         // One value per serving, shared by that serving's steps even when they run concurrently.
@@ -510,7 +512,11 @@ fn run_op(
         if attempt == 1 {
             split("fresh", "kept")?;
         }
-        let called = (world.call)(body, &args, &in_force);
+        let args = match &rendered {
+            Ok(a) => a,
+            Err(e) => return Err(anyhow!("{e:#}")),
+        };
+        let called = (world.call)(body, args, &in_force);
         report_network_retries(world, idx, l);
         let why = match called {
             Err(e) => match crate::interp::transient_network(&e) {
