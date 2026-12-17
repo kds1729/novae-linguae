@@ -530,6 +530,9 @@ impl<'a> Expander<'a> {
         if let Some(o) = s.get("outputs") {
             out["outputs"] = o.clone();
         }
+        if s.get("idempotent").and_then(|v| v.as_bool()) == Some(true) {
+            out["idempotent"] = J::Bool(true);
+        }
         Ok(out)
     }
 
@@ -796,7 +799,7 @@ fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>
         let g = ground(a.get("resource").unwrap_or(&J::Null), &[], &[])?;
         let want = st(a, "state");
         let decl = decl_for(decls, &g.class, None).ok_or_else(|| anyhow!("assumption-unobservable: {} = {want} (no probe declared for `{}`)", g.render(), g.class))?;
-        let (status, seen) = observe_resource(lib, decl, &g.key, env.world.call)?;
+        let (status, seen) = observe_resource(lib, decl, &g.key, &|b: &J, a: &[J], _: &[(String, String)]| kitchen::read_retrying(&env.world, 0, &g.render(), b, a))?;
         match seen {
             Some(o) if crate::plan::satisfies(o, &want) => lines.push(format!("observed  {} = {want} ({status})", g.render())),
             Some(o) => bail!("PROBE-REFUTED: {} was assumed {want} but is {o} — nothing ran", g.render()),
@@ -997,7 +1000,7 @@ pub fn scrub(lib: &Library, receipt_addr: &str, keep: &[String], env: &mut Env) 
                 any = true;
                 let g = ground(e.get("resource").unwrap_or(&J::Null), &[], &args)?;
                 let decl = decl_for(&decls, &g.class, Some(sid)).ok_or_else(|| anyhow!("no-readiness-declaration: class `{}`", g.class))?;
-                if observe_resource(lib, decl, &g.key, env.world.call)?.1 != Some("absent") {
+                if observe_resource(lib, decl, &g.key, &|b: &J, a: &[J], _: &[(String, String)]| kitchen::read_retrying(&env.world, 0, &g.render(), b, a))?.1 != Some("absent") {
                     if !recorded.iter().any(|(rs, rg)| rs == sid && *rg == g) {
                         foreign.push(g.render());
                     }
@@ -1159,7 +1162,7 @@ pub fn audit(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<(Vec<St
                 leftovers.push(format!("{} (unobservable)", g.render()));
                 continue;
             };
-            let (status, seen) = observe_resource(lib, decl, &g.key, env.world.call)?;
+            let (status, seen) = observe_resource(lib, decl, &g.key, &|b: &J, a: &[J], _: &[(String, String)]| kitchen::read_retrying(&env.world, 0, &g.render(), b, a))?;
             if seen == Some("absent") {
                 lines.push(format!("audit     {}  absent ({status})", g.render()));
             } else {

@@ -83,6 +83,7 @@
         "target": { "$ref": "common.schema.json#/$defs/fn_address", "description": "The certified operation this step applies." },
         "args": { "type": "array", "items": { "$ref": "#/$defs/binding" }, "description": "Positional arguments, one per parameter of the target." },
         "refinements": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/world_refinement" }, "description": "The step's authored requires/ensures (decision 34)." },
+        "idempotent": { "type": "boolean", "description": "Repeating the call gives the same result (a whole-policy write on a resource the dish owns, for one): the kitchen may repeat it after a transient network failure or a 408/429/5xx answer (2026-12-17). Absent: a step with no pre-check is never repeated." },
         "outputs": {
           "type": "array",
           "items": { "type": "object", "required": ["name", "path"], "additionalProperties": false, "properties": { "name": { "$ref": "common.schema.json#/$defs/kebab_name" }, "path": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "A path into the operation's result value (a `Just` payload is entered implicitly; a JSON-string result is parsed)." } } },

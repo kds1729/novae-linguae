@@ -194,6 +194,10 @@
                   }
                 }
               },
+              "idempotent": {
+                "type": "boolean",
+                "description": "Repeating the call gives the same result (a whole-policy write, for one). The executor may repeat it after a network failure that came after the request was sent, or a 408, 429, 500, 502, 503 or 504 answer (2026-12-17). Not read by the checker."
+              },
               "precheck": {
                 "type": "array",
                 "description": "Idempotent provisioning (gcp-provisioning-poc, decided 2026-12-03): before the call the executor probes each resource the step would create. All absent: the call runs. All present with every `match` equal: the step is skipped and its outputs are read from the probe's answer. Anything else stops the run by name. Not read by the checker.",

@@ -323,9 +323,9 @@ pub fn run_plan(
         let l = label(i);
         (world.event)(&Event { index: i, label: l.clone(), phase: "start", detail: String::new() });
         let result = if step.get("kind").and_then(|k| k.as_str()) == Some("wait") {
-            run_wait(step, &l, &records, &bodies, world)
+            run_wait(step, i, &l, &records, &bodies, world)
         } else {
-            run_op(step, &l, &records, &bodies, outputs, &secrets, world)
+            run_op(step, i, &l, &records, &bodies, outputs, &secrets, world)
         };
         let (phase, detail) = match &result {
             Ok((d, _)) if d.starts_with("skipped") => ("skipped", d.clone()),
@@ -400,6 +400,7 @@ const WORKER_STACK_BYTES: usize = 64 << 20;
 
 fn run_op(
     step: &J,
+    idx: usize,
     l: &str,
     records: &BTreeMap<String, J>,
     bodies: &BTreeMap<String, J>,
@@ -409,10 +410,6 @@ fn run_op(
 ) -> Result<(String, BTreeMap<String, J>)> {
     let target = step.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: no target"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
-    if let Some(found) = precheck(step, l, records, bodies, world)? {
-        let outs = read_outputs(step, l, &name, Some(&found.1), " (skipped: read from the probe)")?;
-        return Ok((format!("skipped — {} exists and matches", found.0), outs));
-    }
     let mut uses_secret = false;
     let args = step
         .get("args")
@@ -429,17 +426,95 @@ fn run_op(
         let v = secrets.lock().unwrap_or_else(|p| p.into_inner()).entry(n.clone()).or_insert_with(|| (world.secret)()).clone();
         in_force.push((n, v));
     }
-    let result = (world.call)(body, &args, &in_force)?;
-    if let Some(s) = auth_rejected(&result) {
-        return Err(credentials_rejected(l, &name, s));
+    // A failure after the request may have been sent is repeated only where repeating is safe
+    // (2026-12-17): a create whose pre-check runs again first (it finds what an earlier attempt
+    // made), a delete (an earlier attempt's success answers 404), a step declared idempotent.
+    let refs = step.get("refinements").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let is_delete = !refs.is_empty() && refs.iter().all(|r| r.get("kind").and_then(|k| k.as_str()) == Some("ensures") && r.get("state").and_then(|k| k.as_str()) == Some("absent"));
+    let has_precheck = step.get("precheck").and_then(|p| p.as_array()).is_some_and(|p| !p.is_empty());
+    let repeatable = has_precheck || is_delete || step.get("idempotent").and_then(|v| v.as_bool()) == Some(true);
+    let mut attempt = 1;
+    loop {
+        if let Some(found) = precheck(step, idx, l, records, bodies, world)? {
+            let outs = read_outputs(step, l, &name, Some(&found.1), " (skipped: read from the probe)")?;
+            let after = if attempt > 1 { format!(" (attempt {attempt}: an earlier attempt made it)") } else { String::new() };
+            return Ok((format!("skipped — {} exists and matches{after}", found.0), outs));
+        }
+        let called = (world.call)(body, &args, &in_force);
+        report_network_retries(world, idx, l);
+        let why = match called {
+            Err(e) => match crate::interp::transient_network(&e) {
+                Some(t) if t.sent && repeatable && attempt < crate::interp::NETWORK_ATTEMPTS => e.to_string(),
+                _ => return Err(e),
+            },
+            Ok(result) => {
+                if let Some(s) = auth_rejected(&result) {
+                    return Err(credentials_rejected(l, &name, s));
+                }
+                let (status, ok, doc) = decode_result(&result);
+                let shown = status.map(|s| s.to_string()).unwrap_or_else(|| "a value".into());
+                let note = if attempt > 1 { format!(" (attempt {attempt})") } else { String::new() };
+                if ok {
+                    let outs = read_outputs(step, l, &name, doc.as_ref(), "")?;
+                    return Ok((format!("{name} answered {shown}{note}"), outs));
+                }
+                if attempt > 1 && is_delete && status == Some(404) {
+                    return Ok((format!("{name} answered 404{note}: already absent (an earlier attempt deleted it)"), BTreeMap::new()));
+                }
+                if !(transient_status(status) && repeatable && attempt < crate::interp::NETWORK_ATTEMPTS) {
+                    return Err(anyhow!("step-failed: {l} ({name}) answered {shown}{note}"));
+                }
+                format!("answered {shown}")
+            }
+        };
+        retry_event(world, idx, l, attempt, &why);
+        step_sleep(world, attempt);
+        attempt += 1;
     }
-    let (status, ok, doc) = decode_result(&result);
-    let shown = status.map(|s| s.to_string()).unwrap_or_else(|| "a value".into());
-    if !ok {
-        return Err(anyhow!("step-failed: {l} ({name}) answered {shown}"));
+}
+
+/// Statuses a client repeats (Google's retry guidance): request timeout, too many requests, and
+/// the server errors that say "try again".
+fn transient_status(s: Option<i64>) -> bool {
+    matches!(s, Some(408 | 429 | 500 | 502 | 503 | 504))
+}
+
+/// The transport's own retries during the last call, as `retry` events.
+fn report_network_retries(world: &World, idx: usize, l: &str) {
+    for line in crate::interp::take_network_retries() {
+        (world.event)(&Event { index: idx, label: l.to_string(), phase: "retry", detail: line });
     }
-    let outs = read_outputs(step, l, &name, doc.as_ref(), "")?;
-    Ok((format!("{name} answered {shown}"), outs))
+}
+
+fn retry_event(world: &World, idx: usize, l: &str, attempt: u32, why: &str) {
+    let detail = format!("attempt {attempt}/{} failed: {why}; trying again", crate::interp::NETWORK_ATTEMPTS);
+    (world.event)(&Event { index: idx, label: l.to_string(), phase: "retry", detail });
+}
+
+fn step_sleep(world: &World, attempt: u32) {
+    (world.sleep)(crate::interp::backoff_ms(attempt).div_ceil(1000));
+}
+
+/// One read through the effect boundary (a probe, a document, a settled read), repeated after a
+/// transient network failure or a 408/429/5xx answer (2026-12-17). A read changes nothing, so
+/// repeating it is always safe. The last attempt's result stands.
+pub fn read_retrying(world: &World, idx: usize, l: &str, body: &J, args: &[J]) -> Result<J> {
+    let mut attempt = 1;
+    loop {
+        let r = (world.call)(body, args, &[]);
+        report_network_retries(world, idx, l);
+        let why = match &r {
+            Err(e) if crate::interp::transient_network(e).is_some() => e.to_string(),
+            Ok(v) if transient_status(decode_result(v).0) => format!("answered {}", decode_result(v).0.unwrap_or(0)),
+            _ => return r,
+        };
+        if attempt >= crate::interp::NETWORK_ATTEMPTS {
+            return r;
+        }
+        retry_event(world, idx, l, attempt, &why);
+        step_sleep(world, attempt);
+        attempt += 1;
+    }
 }
 
 /// A step's declared outputs, read from a JSON document (the call's response, or the probe's
@@ -475,7 +550,7 @@ fn render_resource(r: &J) -> String {
 /// Probe what a create step would make. `None`: everything absent, run the call. `Some((what,
 /// answer))`: everything present and matching, skip the step (the first probe's JSON answer feeds
 /// its outputs). Anything else is a named failure.
-fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<Option<(String, J)>> {
+fn precheck(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<Option<(String, J)>> {
     let checks = step.get("precheck").and_then(|p| p.as_array()).cloned().unwrap_or_default();
     if checks.is_empty() {
         return Ok(None);
@@ -487,7 +562,7 @@ fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         let target = c.pointer("/probe/target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: a precheck has no probe"))?;
         let (pname, pbody) = resolve_body(target, records, bodies)?;
         let args: Vec<J> = c.pointer("/probe/args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        let result = (world.call)(pbody, &args, &[])?;
+        let result = read_retrying(world, idx, l, pbody, &args)?;
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &pname, s));
         }
@@ -498,7 +573,7 @@ fn precheck(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
                 // The settings are read from the resource's document when the class declares a
                 // document read (2026-12-15); otherwise from the probe's own answer.
                 let doc = match c.get("document") {
-                    Some(d) => read_document(d, l, records, bodies, world)?,
+                    Some(d) => read_document(d, idx, l, records, bodies, world)?,
                     None => decode_result(&result).2,
                 }
                 .unwrap_or(J::Null);
@@ -539,18 +614,18 @@ fn exists_path(v: &J) -> Option<Vec<J>> {
 }
 
 /// Read a resource's document (`{target, args}`: a record answering `Maybe Json` or `{status, body}`).
-fn read_document(d: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<Option<J>> {
+fn read_document(d: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<Option<J>> {
     let target = d.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: a document read has no target"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
     let args: Vec<J> = d.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-    let result = (world.call)(body, &args, &[])?;
+    let result = read_retrying(world, idx, l, body, &args)?;
     if let Some(s) = auth_rejected(&result) {
         return Err(credentials_rejected(l, &name, s));
     }
     Ok(crate::plan::document_of(&result))
 }
 
-fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<(String, BTreeMap<String, J>)> {
+fn run_wait(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<String, J>, world: &World) -> Result<(String, BTreeMap<String, J>)> {
     let until = step.get("until").and_then(|u| u.as_str()).unwrap_or("");
     let target = step.pointer("/probe/target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: wait has no probe"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
@@ -564,9 +639,8 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
     let resource = step.get("resource").cloned().unwrap_or(J::Null);
     let mut waited = 0u64;
     let mut polls = 0u32;
-    loop {
-        polls += 1;
-        let result = (world.call)(body, &args, &[])?;
+    let poll = || -> Result<(i64, Option<&'static str>)> {
+        let result = read_retrying(world, idx, l, body, &args)?;
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &name, s));
         }
@@ -575,7 +649,7 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         // document says whether it is usable.
         if until == "ready" && observed == Some("exists") {
             if let (Some(d), Some(r)) = (step.get("document"), readiness.as_ref()) {
-                if read_document(d, l, records, bodies, world)?.is_some_and(|doc| r.holds(&doc.to_string())) {
+                if read_document(d, idx, l, records, bodies, world)?.is_some_and(|doc| r.holds(&doc.to_string())) {
                     observed = Some("ready");
                 }
             }
@@ -586,11 +660,25 @@ fn run_wait(step: &J, l: &str, records: &BTreeMap<String, J>, bodies: &BTreeMap<
         if until == "ready" && observed == Some("ready") {
             if let Some(s) = step.get("settled") {
                 let absent: Vec<J> = s.get("absent").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                if !read_document(s, l, records, bodies, world)?.is_some_and(|doc| !crate::plan::path_present(&doc, &absent)) {
+                if !read_document(s, idx, l, records, bodies, world)?.is_some_and(|doc| !crate::plan::path_present(&doc, &absent)) {
                     observed = Some("exists");
                 }
             }
         }
+        Ok((status, observed))
+    };
+    loop {
+        polls += 1;
+        // A poll the network failed even after its retries is a poll with no answer (2026-12-17):
+        // the wait goes on within its limit.
+        let (status, observed) = match poll() {
+            Ok(v) => v,
+            Err(e) if crate::interp::transient_network(&e).is_some() => {
+                (world.event)(&Event { index: idx, label: l.to_string(), phase: "retry", detail: format!("poll {polls} had no answer: {e}; the wait goes on") });
+                (0, None)
+            }
+            Err(e) => return Err(e),
+        };
         let reached = match until {
             "ready" => observed == Some("ready"),
             "absent" => observed == Some("absent"),
@@ -1243,5 +1331,133 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
         assert_ne!(a, b);
+    }
+
+    // ------------------------------------------------------------ retries (2026-12-17)
+
+    fn sent_blip() -> anyhow::Error {
+        anyhow::Error::new(crate::interp::TransientNetwork { sent: true, message: "reading response: connection reset".into() })
+    }
+
+    fn one_step(step: J) -> J {
+        json!({ "kind": "plan", "schema_version": "0.1.0", "assume": [], "steps": [step], "waves": [[0]] })
+    }
+
+    fn events_world<'a>(call: &'a (dyn Fn(&J, &[J], &[(String, String)]) -> Result<J> + Sync), events: &'a (dyn Fn(&Event) + Sync)) -> World<'a> {
+        World { call, sleep: &quiet_sleep, secret: &fixed_secret, event: events, interrupted: &never_interrupted, init_thread: &no_init, parallel: 1 }
+    }
+
+    #[test]
+    fn a_create_cut_off_after_sending_checks_again_and_skips_what_it_made() {
+        let f = fixture();
+        let creates = AtomicU64::new(0);
+        let gets = AtomicU64::new(0);
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            match which(body).as_str() {
+                "create" => {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    Err(sent_blip())
+                }
+                // Absent before the first attempt; present (made by it) on the check before the second.
+                _ => Ok(if gets.fetch_add(1, Ordering::SeqCst) == 0 { http(404, "{}") } else { http(200, r#"{"selfLink":"l"}"#) }),
+            }
+        };
+        let seen: Mutex<Vec<Event>> = Mutex::new(vec![]);
+        let ev = |e: &Event| seen.lock().unwrap().push(e.clone());
+        let step = json!({ "label": "s1/create", "target": f.create, "args": [s("proj"), s("{}")],
+            "refinements": [{ "kind": "ensures", "resource": res("db", "db"), "state": "exists" }],
+            "precheck": [{ "resource": res("db", "db"), "probe": { "target": f.get, "args": [s("db")] } }] });
+        let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &events_world(&call, &ev)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(creates.load(Ordering::SeqCst), 1, "the create is not sent twice");
+        assert!(rep.steps[0].detail.contains("an earlier attempt made it"), "{}", rep.steps[0].detail);
+        assert!(seen.lock().unwrap().iter().any(|e| e.phase == "retry" && e.detail.contains("attempt 1/5")), "the retry is reported");
+    }
+
+    #[test]
+    fn a_write_with_no_precheck_is_not_repeated_after_sending() {
+        let f = fixture();
+        let n = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            n.fetch_add(1, Ordering::SeqCst);
+            Err(sent_blip())
+        };
+        let step = json!({ "label": "s1/user", "target": f.user, "args": [s("db"), s("{}")], "refinements": [] });
+        let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(!rep.ok());
+        assert_eq!(n.load(Ordering::SeqCst), 1, "its effect on a repeat is unknown");
+        assert!(rep.steps[0].detail.contains("connection reset"), "{}", rep.steps[0].detail);
+    }
+
+    #[test]
+    fn an_idempotent_write_is_repeated_after_a_503_and_a_400_is_not() {
+        let f = fixture();
+        let n = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(if n.fetch_add(1, Ordering::SeqCst) == 0 { http(503, "{}") } else { http(200, "{}") })
+        };
+        let step = json!({ "label": "s1/policy", "target": f.user, "args": [s("db"), s("{}")], "refinements": [], "idempotent": true });
+        let rep = run_plan(&one_step(step.clone()), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert!(rep.steps[0].detail.contains("answered 200 (attempt 2)"), "{}", rep.steps[0].detail);
+
+        let m = AtomicU64::new(0);
+        let bad = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            m.fetch_add(1, Ordering::SeqCst);
+            Ok(http(400, "{}"))
+        };
+        let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &World::new(&bad, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(!rep.ok());
+        assert_eq!(m.load(Ordering::SeqCst), 1, "an answer, not a blip");
+    }
+
+    #[test]
+    fn a_repeated_delete_that_answers_404_counts_as_done() {
+        let f = fixture();
+        let n = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 { Err(sent_blip()) } else { Ok(http(404, "{}")) }
+        };
+        let step = json!({ "label": "s1/delete", "target": f.get, "args": [s("db")],
+            "refinements": [{ "kind": "ensures", "resource": res("db", "db"), "state": "absent" }] });
+        let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert!(rep.steps[0].detail.contains("already absent"), "{}", rep.steps[0].detail);
+    }
+
+    #[test]
+    fn five_failures_in_a_row_stand_with_the_attempts_shown() {
+        let f = fixture();
+        let n = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(http(503, "{}"))
+        };
+        let step = json!({ "label": "s1/policy", "target": f.user, "args": [s("db"), s("{}")], "refinements": [], "idempotent": true });
+        let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(!rep.ok());
+        assert_eq!(n.load(Ordering::SeqCst), 5);
+        assert!(rep.steps[0].detail.contains("answered 503 (attempt 5)"), "{}", rep.steps[0].detail);
+    }
+
+    #[test]
+    fn a_wait_poll_the_network_drops_is_a_poll_with_no_answer() {
+        let f = fixture();
+        let n = AtomicU64::new(0);
+        // The first poll fails all five of its reads; the next poll answers ready.
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            if n.fetch_add(1, Ordering::SeqCst) < 5 { Err(sent_blip()) } else { Ok(http(200, r#"{"state":"RUNNABLE"}"#)) }
+        };
+        let seen: Mutex<Vec<Event>> = Mutex::new(vec![]);
+        let ev = |e: &Event| seen.lock().unwrap().push(e.clone());
+        let step = json!({ "kind": "wait", "label": "wait/db/db", "resource": res("db", "db"), "until": "ready",
+            "probe": { "target": f.get, "args": [s("db")] }, "ready_when": { "path": ["state"], "equals": s("RUNNABLE") },
+            "interval_seconds": 5, "limit_seconds": 60 });
+        let mut plan = one_step(step);
+        plan["assume"] = json!([{ "resource": res("db", "db"), "state": "exists" }]);
+        let rep = run_plan(&plan, &f.records, &f.bodies, true, &events_world(&call, &ev)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert!(rep.steps[0].detail.contains("after 2 poll(s)"), "{}", rep.steps[0].detail);
+        assert!(seen.lock().unwrap().iter().any(|e| e.detail.contains("had no answer")), "reported");
     }
 }
