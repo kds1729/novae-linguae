@@ -416,6 +416,12 @@
                     "required": [
                       "kind"
                     ]
+                  },
+                  "envelope": {
+                    "enum": [
+                      "policy",
+                      "none"
+                    ]
                   }
                 },
                 "description": "One IAM binding added or removed (added 2026-12-17): the executor reads the policy with `read`, changes only `member` in `role`, and passes `{\"policy\": …}` (etag kept) as the step's last argument, whose plan value is the placeholder `{{policy-edit}}`. A 409 (concurrent change) reads again. Not read by the checker."

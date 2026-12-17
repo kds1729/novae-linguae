@@ -499,8 +499,8 @@ fn step_contract(
         if let Some(a) = pargs.iter().find(|a| run_time_tag(a).is_some()) {
             return Err(anyhow!("wait step {n}: probe argument {a} is known only at run time — a wait's probe must be literal"));
         }
-        if until == "ready" && step.get("ready_when").is_none() {
-            return Err(anyhow!("wait step {n}: a wait until ready needs `ready_when` (which field means usable)"));
+        if until == "ready" && step.get("ready_when").is_none() && step.get("member_of").is_none() {
+            return Err(anyhow!("wait step {n}: a wait until ready needs `ready_when` (which field means usable) or `member_of` (an IAM binding)"));
         }
         // The resource's document, read for `ready_when` (2026-12-15), and the settled read
         // (2026-12-16): each held to the probe's rules.

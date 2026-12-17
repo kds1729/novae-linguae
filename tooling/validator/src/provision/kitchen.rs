@@ -521,7 +521,9 @@ fn run_policy_edit(
             return Ok((format!("skipped — {what}: {state}"), BTreeMap::new()));
         }
         edit_policy(&mut policy, &role, &member, add);
-        let new_body = json!({ "kind": "string", "value": json!({ "policy": policy }).to_string() });
+        // Most APIs take `{"policy": …}`; Cloud Storage takes the policy itself (`envelope: none`).
+        let doc = if pe.get("envelope").and_then(|e| e.as_str()) == Some("none") { policy.clone() } else { json!({ "policy": policy }) };
+        let new_body = json!({ "kind": "string", "value": doc.to_string() });
         let mut call_args = args.clone();
         call_args.push(new_body);
         let called = (world.call)(body, &call_args, &[]);

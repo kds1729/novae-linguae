@@ -94,6 +94,7 @@
           "properties": {
             "read": { "type": "object", "required": ["target", "args"], "additionalProperties": false, "properties": { "target": { "$ref": "common.schema.json#/$defs/fn_address" }, "args": { "type": "array", "items": { "$ref": "#/$defs/binding" } } }, "description": "The record that reads the current policy (with its etag)." },
             "action": { "enum": ["add", "remove"] },
+            "envelope": { "enum": ["policy", "none"], "description": "How the written body carries the policy: `{\"policy\": …}` (default) or the policy itself (Cloud Storage)." },
             "role": { "$ref": "#/$defs/binding", "description": "Grounds at plan time." },
             "member": { "$ref": "#/$defs/binding", "description": "Grounds at plan time." }
           },

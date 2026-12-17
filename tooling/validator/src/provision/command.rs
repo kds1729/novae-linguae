@@ -546,6 +546,9 @@ impl<'a> Expander<'a> {
                 "action": pe.get("action").cloned().unwrap_or(J::Null),
                 "role": literal("role")?, "member": literal("member")?,
             });
+            if let Some(e) = pe.get("envelope") {
+                out["policy_edit"]["envelope"] = e.clone();
+            }
             out["args"].as_array_mut().expect("args").push(json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("{{policy-edit}}") }));
         }
         Ok(out)
