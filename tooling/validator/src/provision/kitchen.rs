@@ -111,6 +111,13 @@ pub struct Event {
     pub detail: String,
 }
 
+/// A status the class declares as meaning absent (2026-12-17: Cloud SQL answers 403, not 404, for a
+/// database of a deleted instance), checked before a 401/403 is taken as refused credentials.
+pub fn absent_status(decl: &J, result: &J) -> Option<i64> {
+    let s = auth_rejected(result).or_else(|| decode_result(result).0)?;
+    decl.get("absent_on").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|x| x.as_i64() == Some(s))).then_some(s)
+}
+
 /// The status of a call that refused its credentials (401 unauthenticated, 403 forbidden).
 pub fn auth_rejected(result: &J) -> Option<i64> {
     match decode_result(result).0 {
@@ -754,6 +761,10 @@ fn precheck(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies
         let (pname, pbody) = resolve_body(target, records, bodies)?;
         let args: Vec<J> = c.pointer("/probe/args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
         let result = read_retrying(world, idx, l, pbody, &args)?;
+        if let Some(s) = absent_status(c, &result) {
+            absent.push(format!("{what} ({s})"));
+            continue;
+        }
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &pname, s));
         }
@@ -835,6 +846,9 @@ fn run_wait(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies
     let mut polls = 0u32;
     let poll = || -> Result<(i64, Option<&'static str>)> {
         let result = read_retrying(world, idx, l, body, &args)?;
+        if let Some(s) = absent_status(step, &result) {
+            return Ok((s, Some("absent")));
+        }
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &name, s));
         }
@@ -1843,6 +1857,25 @@ mod tests {
         assert!(body.contains("{{secret:output-s1/read.key}}") && !body.contains("S0VZ"), "{body}");
         assert_eq!(seen[0].1, vec![("output-s1/read.key".to_string(), "S0VZ".to_string())]);
         assert!(!rep.outputs.contains_key("s1/read"), "{:?}", rep.outputs);
+    }
+
+    #[test]
+    fn a_status_the_class_declares_absent_ends_a_wait_for_absence() {
+        let f = fixture();
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> { Ok(http(403, "{}")) };
+        let step = json!({ "kind": "wait", "label": "wait/db/db/absent", "resource": res("db", "db"), "until": "absent",
+            "probe": { "target": f.get, "args": [s("db")] }, "absent_on": [403], "interval_seconds": 5, "limit_seconds": 60 });
+        let mut plan = one_step(step.clone());
+        plan["assume"] = json!([{ "resource": res("db", "db"), "state": "exists" }]);
+        let rep = run_plan(&plan, &f.records, &f.bodies, true, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        // Without the declaration a 403 is refused credentials.
+        let mut bare = step;
+        bare.as_object_mut().unwrap().remove("absent_on");
+        let mut plan = one_step(bare);
+        plan["assume"] = json!([{ "resource": res("db", "db"), "state": "exists" }]);
+        let rep = run_plan(&plan, &f.records, &f.bodies, true, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.first_failure().unwrap().detail.contains("credentials"), "{:?}", rep.steps);
     }
 }
 

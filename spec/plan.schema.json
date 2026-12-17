@@ -366,6 +366,13 @@
                         }
                       },
                       "description": "An IAM binding observed through its policy (added 2026-12-17): the probe answers the policy document; the binding is `ready` when an unconditional binding of `role` lists `member`, `absent` when the policy reads without it. Not read by the checker."
+                    },
+                    "absent_on": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      },
+                      "description": "Statuses that mean absent for this resource (added 2026-12-17). Not read by the checker."
                     }
                   }
                 }
@@ -664,6 +671,13 @@
                   }
                 },
                 "description": "An IAM binding observed through its policy (added 2026-12-17): the probe answers the policy document; the binding is `ready` when an unconditional binding of `role` lists `member`, `absent` when the policy reads without it. Not read by the checker."
+              },
+              "absent_on": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "description": "Statuses that mean absent for this resource (added 2026-12-17). Not read by the checker."
               }
             }
           }

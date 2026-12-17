@@ -46,6 +46,7 @@
         "anyOf": [{ "required": ["ready_when"] }, { "required": ["member_of"] }],
         "properties": {
           "class": { "$ref": "common.schema.json#/$defs/kebab_name", "description": "The resource class whose readiness this declares." },
+          "absent_on": { "type": "array", "items": { "type": "integer", "minimum": 400, "maximum": 499 }, "uniqueItems": true, "description": "Added 2026-12-17: statuses that mean absent for this class, beside 404 (Cloud SQL answers 403 for a database of a deleted instance). Checked before a 401/403 is taken as refused credentials." },
           "member_of": {
             "type": "object", "required": ["role", "member"], "additionalProperties": false,
             "properties": { "role": { "$ref": "#/$defs/binding" }, "member": { "$ref": "#/$defs/binding" } },

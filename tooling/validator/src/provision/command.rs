@@ -631,6 +631,9 @@ impl<'a> Expander<'a> {
                 if let Some(e) = r.get("exists_when") {
                     d["exists_when"] = e.clone();
                 }
+                if let Some(a) = r.get("absent_on") {
+                    d["absent_on"] = a.clone();
+                }
                 // An IAM binding's readiness (2026-12-17): the member holds the role in the policy
                 // the probe reads. Role and member are usually the resource's key parts.
                 if let Some(m) = r.get("member_of") {
@@ -680,6 +683,9 @@ fn prechecks(step: &J, decls: &[J], sid: &str) -> Result<Vec<J>> {
         }
         if let Some(m) = planner::member_of_for(decl, &g)? {
             pc["member_of"] = m;
+        }
+        if let Some(a) = decl.get("absent_on") {
+            pc["absent_on"] = a.clone();
         }
         out.push(pc);
     }
@@ -743,6 +749,9 @@ fn observe_unsettled(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<
             .unwrap_or_default(),
     });
     let r = call(body, &args, &[])?;
+    if let Some(s) = kitchen::absent_status(decl, &r) {
+        return Ok((s, Some("absent")));
+    }
     if let Some(s) = kitchen::auth_rejected(&r) {
         let name = rec.pointer("/name_hints/0").and_then(|n| n.as_str()).unwrap_or(&probe);
         bail!("credentials-rejected: observing with {name} answered {s}; no observation expects it (check the run's credentials and permissions)");

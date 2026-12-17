@@ -235,6 +235,9 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
     if let Some(e) = decl.get("exists_when") {
         w["exists_when"] = e.clone();
     }
+    if let Some(a) = decl.get("absent_on") {
+        w["absent_on"] = a.clone();
+    }
     Ok(w)
 }
 
