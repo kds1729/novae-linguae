@@ -855,7 +855,7 @@ fn note_network_retry(line: String) {
     NETWORK_RETRIES.with(|r| r.borrow_mut().push(line));
 }
 
-fn network_sleep(n: u32) {
+pub(crate) fn network_sleep(n: u32) {
     if !NETWORK_SLEEP_OFF.with(|o| o.get()) {
         std::thread::sleep(std::time::Duration::from_millis(backoff_ms(n)));
     }

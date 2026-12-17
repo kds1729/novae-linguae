@@ -113,7 +113,7 @@ fn google_adc_fetch() -> Result<Fetched> {
         }
         None => {
             let headers = vec![("Metadata-Flavor".to_string(), "Google".to_string())];
-            let (status, body) = crate::interp::http_roundtrip("GET", METADATA_TOKEN, &headers, None)
+            let (status, body) = with_retries(&|| crate::interp::http_roundtrip("GET", METADATA_TOKEN, &headers, None))
                 .map_err(|e| anyhow!("no ADC file and no metadata server ({e}); run `gcloud auth application-default login`"))?;
             if status != 200 {
                 bail!("the metadata server answered {status} for a token");
@@ -147,12 +147,31 @@ pub fn from_adc_json(creds: &J, post: &dyn Fn(&str, &str) -> Result<(i128, Strin
         }
         other => bail!("credentials-unsupported: ADC type `{other}` (supported: authorized_user, service_account)"),
     };
-    let (status, body) = post(&url, &form)?;
+    let (status, body) = with_retries(&|| post(&url, &form))?;
     if status != 200 {
         // The body of a refused exchange names the reason (e.g. invalid_grant: the login expired).
         bail!("the token endpoint answered {status}: {}", &body[..body.len().min(200)]);
     }
     parse_token_response(&body)
+}
+
+/// A token request repeated after a transient network failure or a 408/429/5xx answer
+/// (2026-12-17: the token endpoint answered 503 once and a run stopped before its first step). A
+/// token exchange changes nothing, so repeating it is safe. The last attempt's answer stands.
+fn with_retries(call: &dyn Fn() -> Result<(i128, String)>) -> Result<(i128, String)> {
+    let mut attempt = 1;
+    loop {
+        let r = call();
+        let transient = match &r {
+            Err(e) => crate::interp::transient_network(e).is_some(),
+            Ok((s, _)) => matches!(*s, 408 | 429 | 500 | 502 | 503 | 504),
+        };
+        if !transient || attempt >= crate::interp::NETWORK_ATTEMPTS {
+            return r;
+        }
+        crate::interp::network_sleep(attempt);
+        attempt += 1;
+    }
 }
 
 fn post_form(url: &str, form: &str) -> Result<(i128, String)> {
@@ -252,6 +271,21 @@ mod tests {
         let post = |_: &str, _: &str| -> Result<(i128, String)> { Ok((400, r#"{"error":"invalid_grant"}"#.into())) };
         let e = from_adc_json(&creds, &post).err().unwrap().to_string();
         assert!(e.contains("400") && e.contains("invalid_grant"), "{e}");
+    }
+
+    #[test]
+    fn a_token_endpoint_that_answers_503_is_asked_again() {
+        let creds = serde_json::json!({ "type": "authorized_user", "client_id": "i", "client_secret": "s", "refresh_token": "r" });
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let post = |_: &str, _: &str| -> Result<(i128, String)> {
+            Ok(if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { (503, r#"{"error":"internal_failure"}"#.into()) }
+               else { (200, r#"{"access_token":"ya29.y","expires_in":60}"#.into()) })
+        };
+        crate::interp::network_sleep_off(true);
+        let f = from_adc_json(&creds, &post);
+        crate::interp::network_sleep_off(false);
+        assert_eq!(f.unwrap().token, "ya29.y");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
