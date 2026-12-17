@@ -273,8 +273,14 @@ fn substitute_secrets(value: &str) -> Result<String> {
             let Some(end) = after.find("}}") else {
                 bail!("unterminated {{{{secret:...}}}} placeholder in header value");
             };
-            let name = &after[..end];
+            // `{{secret:NAME|base64}}` (2026-12-17): the value base64-encoded, for an API that
+            // takes secret bytes that way (Secret Manager's `payload.data`).
+            let (name, b64) = match after[..end].strip_suffix("|base64") {
+                Some(n) => (n, true),
+                None => (&after[..end], false),
+            };
             match e.secrets.get(name) {
+                Some(v) if b64 => out.push_str(&base64::engine::general_purpose::STANDARD.encode(v.as_bytes())),
                 Some(v) => out.push_str(v),
                 None => bail!("secret `{name}` is not supplied (pass --secret {name}=...)"),
             }
@@ -3245,6 +3251,7 @@ mod tests {
         super::set_effect_secrets(vec![("tok".to_string(), "s3cr3t".to_string())]);
         assert_eq!(super::substitute_secrets("Bearer {{secret:tok}}").unwrap(), "Bearer s3cr3t");
         assert_eq!(super::substitute_secrets("no placeholders").unwrap(), "no placeholders");
+        assert_eq!(super::substitute_secrets(r#"{"data":"{{secret:tok|base64}}"}"#).unwrap(), r#"{"data":"czNjcjN0"}"#, "base64 of the value");
         let missing = super::substitute_secrets("{{secret:absent}}").unwrap_err().to_string();
         assert!(missing.contains("absent"), "{missing}");
         clear_effects();

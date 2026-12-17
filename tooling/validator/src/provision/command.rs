@@ -471,6 +471,7 @@ impl<'a> Expander<'a> {
                 J::Object(m)
             }
             Some("json-list") => J::Array(arr(b, "items").iter().map(|x| self.render_json(sid, x)).collect::<Result<_>>()?),
+            Some("secret") if b.get("encoding").and_then(|e| e.as_str()) == Some("base64") => json!("{{secret|base64}}"),
             Some("secret") => json!("{{secret}}"),
             Some("concat") => match self.ground(sid, b)? {
                 Some(v) => plain(&v)?,

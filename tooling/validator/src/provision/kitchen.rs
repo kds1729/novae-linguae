@@ -189,6 +189,9 @@ fn render_arg(a: &J, label: &str, outputs: &BTreeMap<String, BTreeMap<String, J>
                 if inner == "secret" {
                     *uses_secret = true;
                     out.push_str(&format!("{{{{secret:{}}}}}", secret_name(label)));
+                } else if inner == "secret|base64" {
+                    *uses_secret = true;
+                    out.push_str(&format!("{{{{secret:{}|base64}}}}", secret_name(label)));
                 } else {
                     out.push_str(&json_escape(&scalar_text(&lookup(inner)?)?));
                 }
@@ -1459,5 +1462,14 @@ mod tests {
         assert!(rep.ok(), "{:?}", rep.steps);
         assert!(rep.steps[0].detail.contains("after 2 poll(s)"), "{}", rep.steps[0].detail);
         assert!(seen.lock().unwrap().iter().any(|e| e.detail.contains("had no answer")), "reported");
+    }
+
+    #[test]
+    fn a_base64_secret_placeholder_names_the_servings_secret_with_the_encoding() {
+        let mut uses = false;
+        let a = json!({ "kind": "variant", "tag": "LaterJson", "payload": s(r#"{"payload":{"data":"{{secret|base64}}"}}"#) });
+        let out = render_arg(&a, "s12/secret-version", &BTreeMap::new(), &mut uses).unwrap();
+        assert!(uses);
+        assert_eq!(out, s(r#"{"payload":{"data":"{{secret:serving-s12|base64}}"}}"#));
     }
 }
