@@ -19,7 +19,12 @@
       "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
       "additionalProperties": {
         "type": "object", "required": ["source"], "additionalProperties": false,
-        "properties": { "source": { "enum": ["google-adc"], "description": "google-adc: Google Application Default Credentials (the GOOGLE_APPLICATION_CREDENTIALS file, else the gcloud ADC file, else the VM's metadata server)." } }
+        "properties": {
+          "source": { "enum": ["google-adc", "gcp-secret"], "description": "google-adc: Google Application Default Credentials (the GOOGLE_APPLICATION_CREDENTIALS file, else the gcloud ADC file, else the VM's metadata server). gcp-secret (2026-12-17): the latest version of a Secret Manager secret, read with the google-adc login (a non-Google API's token an operator keeps there)." },
+          "project": { "type": "string", "minLength": 1, "maxLength": 128, "description": "gcp-secret only: the project holding the secret." },
+          "secret": { "type": "string", "minLength": 1, "maxLength": 255, "description": "gcp-secret only: the secret's id." }
+        },
+        "allOf": [{ "if": { "properties": { "source": { "const": "gcp-secret" } } }, "then": { "required": ["project", "secret"] } }]
       }
     },
     "servings": {

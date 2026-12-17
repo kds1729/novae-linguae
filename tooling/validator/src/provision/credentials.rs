@@ -16,6 +16,9 @@
 //!   (`~/.config/gcloud/application_default_credentials.json`), else the metadata server of the
 //!   VM the run is on. File types `authorized_user` (a user login: refresh-token exchange) and
 //!   `service_account` (a key: signed JWT exchange). Any other type is refused by name.
+//! - `gcp-secret` (2026-12-17) — the latest version of a Secret Manager secret, read with the
+//!   google-adc login: `{"source": "gcp-secret", "project": P, "secret": S}`. For a non-Google API
+//!   whose token an operator keeps in Secret Manager (Grafana Cloud's access-policy tokens).
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value as J;
@@ -39,7 +42,13 @@ pub fn from_instance(instance: &J) -> Result<Vec<(String, Box<dyn Source>)>> {
             let source = spec.get("source").and_then(|s| s.as_str()).unwrap_or("");
             let s: Box<dyn Source> = match source {
                 "google-adc" => Box::new(Cached::new("google-adc", Box::new(google_adc_fetch))),
-                other => bail!("credentials-source-unknown: `{other}` for {name} (known: google-adc)"),
+                "gcp-secret" => {
+                    let field = |k: &str| spec.get(k).and_then(|v| v.as_str()).map(String::from).ok_or_else(|| anyhow!("credentials `{name}`: gcp-secret needs `{k}`"));
+                    let (project, secret) = (field("project")?, field("secret")?);
+                    let adc = Cached::new("google-adc", Box::new(google_adc_fetch));
+                    Box::new(Cached::new("gcp-secret", Box::new(move || gcp_secret_fetch(&adc, &project, &secret))))
+                }
+                other => bail!("credentials-source-unknown: `{other}` for {name} (known: google-adc, gcp-secret)"),
             };
             Ok((name.clone(), s))
         })
@@ -85,6 +94,27 @@ impl Source for Cached {
     fn describe(&self) -> String {
         self.kind.to_string()
     }
+}
+
+// ---------------------------------------------------------------------------- gcp-secret
+
+fn gcp_secret_fetch(adc: &Cached, project: &str, secret: &str) -> Result<Fetched> {
+    let url = format!("https://secretmanager.googleapis.com/v1/projects/{project}/secrets/{secret}/versions/latest:access");
+    let headers = vec![("Authorization".to_string(), format!("Bearer {}", adc.token()?))];
+    let (status, body) = with_retries(&|| crate::interp::http_roundtrip("GET", &url, &headers, None))?;
+    if status != 200 {
+        bail!("Secret Manager answered {status} for {project}/{secret}");
+    }
+    secret_payload(&body).map(|token| Fetched { token, lives: Duration::from_secs(3600) })
+}
+
+/// The text of an `…:access` answer's `payload.data` (base64), trimmed.
+pub fn secret_payload(body: &str) -> Result<String> {
+    use base64::Engine;
+    let v: J = serde_json::from_str(body).map_err(|e| anyhow!("Secret Manager answer is not JSON: {e}"))?;
+    let data = v.pointer("/payload/data").and_then(|d| d.as_str()).ok_or_else(|| anyhow!("Secret Manager answer has no payload.data"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| anyhow!("payload.data is not base64: {e}"))?;
+    Ok(String::from_utf8(bytes).map_err(|_| anyhow!("the secret is not text"))?.trim().to_string())
 }
 
 // ---------------------------------------------------------------------------- google-adc
@@ -286,6 +316,16 @@ mod tests {
         crate::interp::network_sleep_off(false);
         assert_eq!(f.unwrap().token, "ya29.y");
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_gcp_secret_source_is_named_and_reads_payload_text() {
+        assert_eq!(secret_payload(r#"{"name":"x","payload":{"data":"IHRvay0xMjMK"}}"#).unwrap(), "tok-123");
+        let inst = serde_json::json!({ "credentials": { "grafana": { "source": "gcp-secret", "project": "p", "secret": "s" } } });
+        let s = from_instance(&inst).unwrap();
+        assert_eq!((s[0].0.as_str(), s[0].1.describe()), ("grafana", "gcp-secret".to_string()));
+        let bad = serde_json::json!({ "credentials": { "grafana": { "source": "gcp-secret", "project": "p" } } });
+        assert!(from_instance(&bad).is_err());
     }
 
     #[test]
