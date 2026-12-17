@@ -190,6 +190,14 @@ pub(crate) fn settled_for(decl: &J, g: &Ground) -> Result<Option<J>> {
     Ok(Some(json!({ "target": target, "args": args, "absent": s.get("absent").cloned().unwrap_or(J::Null) })))
 }
 
+/// A declaration's IAM membership test (2026-12-17), grounded for `g`: `{role, member}` as string
+/// values, if declared.
+pub(crate) fn member_of_for(decl: &J, g: &Ground) -> Result<Option<J>> {
+    let Some(m) = decl.get("member_of") else { return Ok(None) };
+    let part = |k: &str| key_arg(m.get(k).unwrap_or(&J::Null), &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): member_of: {e}", g.class, g.render()));
+    Ok(Some(json!({ "role": part("role")?, "member": part("member")? })))
+}
+
 /// A declaration's document read (2026-12-15), grounded for `g`: `{target, args}`, if declared.
 pub(crate) fn document_for(decl: &J, g: &Ground) -> Result<Option<J>> {
     let Some(d) = decl.get("document") else { return Ok(None) };
@@ -209,7 +217,10 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
         "probe": { "target": probe, "args": args },
         "interval_seconds": interval, "limit_seconds": limit,
     });
-    if until == "ready" {
+    if let Some(m) = member_of_for(decl, g)? {
+        // An IAM binding: the membership test is both its readiness and its absence.
+        w["member_of"] = m;
+    } else if until == "ready" {
         w["ready_when"] = decl.get("ready_when").cloned().ok_or_else(|| anyhow!("readiness of `{}` has no ready_when", g.class))?;
         if let Some(eq) = decl.pointer("/ready_when/equals") {
             w["ready_when"]["equals"] = key_arg(eq, &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): ready_when: {e}", g.class, g.render()))?;

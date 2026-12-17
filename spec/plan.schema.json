@@ -339,9 +339,86 @@
                         }
                       },
                       "description": "A resource observed through a listing (added 2026-12-15): the probe answers a document; the resource exists when this path is present and is absent when it is not."
+                    },
+                    "member_of": {
+                      "type": "object",
+                      "required": [
+                        "role",
+                        "member"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "role": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ]
+                        },
+                        "member": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ]
+                        }
+                      },
+                      "description": "An IAM binding observed through its policy (added 2026-12-17): the probe answers the policy document; the binding is `ready` when an unconditional binding of `role` lists `member`, `absent` when the policy reads without it. Not read by the checker."
                     }
                   }
                 }
+              },
+              "policy_edit": {
+                "type": "object",
+                "required": [
+                  "read",
+                  "action",
+                  "role",
+                  "member"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "read": {
+                    "type": "object",
+                    "required": [
+                      "target",
+                      "args"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "target": {
+                        "type": "string",
+                        "pattern": "^fn_[0-9a-f]{64}$"
+                      },
+                      "args": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": [
+                            "kind"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "action": {
+                    "enum": [
+                      "add",
+                      "remove"
+                    ]
+                  },
+                  "role": {
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "member": {
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ]
+                  }
+                },
+                "description": "One IAM binding added or removed (added 2026-12-17): the executor reads the policy with `read`, changes only `member` in `role`, and passes `{\"policy\": …}` (etag kept) as the step's last argument, whose plan value is the placeholder `{{policy-edit}}`. A 409 (concurrent change) reads again. Not read by the checker."
               }
             },
             "description": "An operation step: apply `target` to `args`. Arguments are value expressions, or one of three run-time forms the checker treats as opaque (spec/world-state.md): the variant `Later` (payload: `<label>.<output>` of an earlier step), `LaterJson` (payload: a JSON body template with `{{<label>.<output>}}` and `{{secret}}` placeholders), `Secret` (a value generated inside the run)."
@@ -554,6 +631,29 @@
                   }
                 },
                 "description": "A resource observed through a listing (added 2026-12-15): the probe answers a document; the resource exists when this path is present and is absent when it is not."
+              },
+              "member_of": {
+                "type": "object",
+                "required": [
+                  "role",
+                  "member"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "role": {
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "member": {
+                    "type": "object",
+                    "required": [
+                      "kind"
+                    ]
+                  }
+                },
+                "description": "An IAM binding observed through its policy (added 2026-12-17): the probe answers the policy document; the binding is `ready` when an unconditional binding of `role` lists `member`, `absent` when the policy reads without it. Not read by the checker."
               }
             }
           }

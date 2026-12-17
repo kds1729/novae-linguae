@@ -534,6 +534,20 @@ impl<'a> Expander<'a> {
         if s.get("idempotent").and_then(|v| v.as_bool()) == Some(true) {
             out["idempotent"] = J::Bool(true);
         }
+        // One IAM binding added to or removed from a policy (2026-12-17): the kitchen reads the
+        // policy, changes that member only, and writes it back as the call's last argument.
+        if let Some(pe) = s.get("policy_edit") {
+            let read_args = arr(pe.get("read").unwrap_or(&J::Null), "args").iter().map(|b| self.arg(sid, b)).collect::<Result<Vec<_>>>()?;
+            let literal = |k: &str| -> Result<J> {
+                self.ground(sid, pe.get(k).unwrap_or(&J::Null))?.ok_or_else(|| anyhow!("policy-edit({sid}): `{k}` must be known at plan time"))
+            };
+            out["policy_edit"] = json!({
+                "read": { "target": pe.pointer("/read/target").cloned().unwrap_or(J::Null), "args": read_args },
+                "action": pe.get("action").cloned().unwrap_or(J::Null),
+                "role": literal("role")?, "member": literal("member")?,
+            });
+            out["args"].as_array_mut().expect("args").push(json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("{{policy-edit}}") }));
+        }
         Ok(out)
     }
 
@@ -589,6 +603,11 @@ impl<'a> Expander<'a> {
                 if let Some(e) = r.get("exists_when") {
                     d["exists_when"] = e.clone();
                 }
+                // An IAM binding's readiness (2026-12-17): the member holds the role in the policy
+                // the probe reads. Role and member are usually the resource's key parts.
+                if let Some(m) = r.get("member_of") {
+                    d["member_of"] = json!({ "role": self.readiness_arg(sid, &m["role"])?, "member": self.readiness_arg(sid, &m["member"])? });
+                }
                 // The settings an existing resource must have to count as this dish's (decided
                 // 2026-12-03): each `equals` grounds to a literal at plan time.
                 let matches = arr(r, "match")
@@ -630,6 +649,9 @@ fn prechecks(step: &J, decls: &[J], sid: &str) -> Result<Vec<J>> {
         }
         if let Some(e) = decl.get("exists_when") {
             pc["exists_when"] = e.clone();
+        }
+        if let Some(m) = planner::member_of_for(decl, &g)? {
+            pc["member_of"] = m;
         }
         out.push(pc);
     }
@@ -696,6 +718,9 @@ fn observe_unsettled(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<
     if let Some(s) = kitchen::auth_rejected(&r) {
         let name = rec.pointer("/name_hints/0").and_then(|n| n.as_str()).unwrap_or(&probe);
         bail!("credentials-rejected: observing with {name} answered {s}; no observation expects it (check the run's credentials and permissions)");
+    }
+    if let Some((role, member)) = planner::member_of_for(decl, &crate::plan::Ground { class: st(decl, "class"), key: key.to_vec() })?.as_ref().and_then(crate::plan::member_of) {
+        return Ok(crate::plan::observe_member(&r, &role, &member));
     }
     let exists_when = decl.get("exists_when").and_then(|e| e.get("path")).and_then(|p| p.as_array()).cloned();
     let (status, seen) = observe_with(&r, readiness.as_ref(), exists_when.as_deref())?;

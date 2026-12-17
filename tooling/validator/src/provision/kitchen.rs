@@ -413,6 +413,9 @@ fn run_op(
 ) -> Result<(String, BTreeMap<String, J>)> {
     let target = step.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: no target"))?;
     let (name, body) = resolve_body(target, records, bodies)?;
+    if let Some(pe) = step.get("policy_edit") {
+        return run_policy_edit(step, pe, idx, l, &name, body, records, bodies, world);
+    }
     let mut uses_secret = false;
     let args = step
         .get("args")
@@ -473,6 +476,112 @@ fn run_op(
         retry_event(world, idx, l, attempt, &why);
         step_sleep(world, attempt);
         attempt += 1;
+    }
+}
+
+/// One IAM binding added to or removed from a policy (2026-12-17): read the policy, change that
+/// member only, write it back with the policy's `etag`. A write that loses to a concurrent change
+/// (409) or meets a transient failure reads again and retries, so another writer's bindings are
+/// never overwritten and the step is safe to repeat.
+#[allow(clippy::too_many_arguments)]
+fn run_policy_edit(
+    step: &J,
+    pe: &J,
+    idx: usize,
+    l: &str,
+    name: &str,
+    body: &J,
+    records: &BTreeMap<String, J>,
+    bodies: &BTreeMap<String, J>,
+    world: &World,
+) -> Result<(String, BTreeMap<String, J>)> {
+    let text = |k: &str| pe.get(k).and_then(|v| v.get("value").or(Some(v))).and_then(|v| v.as_str()).map(String::from);
+    let (role, member) = (text("role").ok_or_else(|| anyhow!("{l}: policy_edit has no role"))?, text("member").ok_or_else(|| anyhow!("{l}: policy_edit has no member"))?);
+    let add = match text("action").as_deref() {
+        Some("add") => true,
+        Some("remove") => false,
+        other => return Err(anyhow!("{l}: policy_edit action {other:?} is not add/remove")),
+    };
+    let read_target = pe.pointer("/read/target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("{l}: policy_edit has no read target"))?;
+    let (read_name, read_body) = resolve_body(read_target, records, bodies)?;
+    let read_args: Vec<J> = pe.pointer("/read/args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let mut args: Vec<J> = step.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    args.pop(); // the `{{policy-edit}}` placeholder: the body is built below
+    let what = format!("{member} in {role}");
+    let mut attempt = 1;
+    loop {
+        let read = read_retrying(world, idx, l, read_body, &read_args)?;
+        if let Some(s) = auth_rejected(&read) {
+            return Err(credentials_rejected(l, &read_name, s));
+        }
+        let mut policy = crate::plan::document_of(&read).ok_or_else(|| anyhow!("policy-unreadable: {l} ({read_name}) returned no policy"))?;
+        let holds = crate::plan::policy_holds(&policy, &role, &member);
+        if holds == add {
+            let state = if add { "already holds it" } else { "already absent" };
+            return Ok((format!("skipped — {what}: {state}"), BTreeMap::new()));
+        }
+        edit_policy(&mut policy, &role, &member, add);
+        let new_body = json!({ "kind": "string", "value": json!({ "policy": policy }).to_string() });
+        let mut call_args = args.clone();
+        call_args.push(new_body);
+        let called = (world.call)(body, &call_args, &[]);
+        report_network_retries(world, idx, l);
+        let why = match called {
+            Err(e) => match crate::interp::transient_network(&e) {
+                Some(_) if attempt < crate::interp::NETWORK_ATTEMPTS => e.to_string(),
+                _ => return Err(e),
+            },
+            Ok(result) => {
+                if let Some(s) = auth_rejected(&result) {
+                    return Err(credentials_rejected(l, name, s));
+                }
+                let (status, ok, _) = decode_result(&result);
+                let shown = status.map(|s| s.to_string()).unwrap_or_else(|| "a value".into());
+                let note = if attempt > 1 { format!(" (attempt {attempt})") } else { String::new() };
+                if ok {
+                    return Ok((format!("{name} answered {shown}{note}: {} {what}", if add { "added" } else { "removed" }), BTreeMap::new()));
+                }
+                // 409: the policy changed since it was read (its etag); read again.
+                if !((transient_status(status) || status == Some(409)) && attempt < crate::interp::NETWORK_ATTEMPTS) {
+                    return Err(anyhow!("step-failed: {l} ({name}) answered {shown}{note}"));
+                }
+                format!("answered {shown}")
+            }
+        };
+        retry_event(world, idx, l, attempt, &why);
+        step_sleep(world, attempt);
+        attempt += 1;
+    }
+}
+
+/// Add `member` to `role`'s unconditional binding (making the binding if there is none), or take it
+/// out (dropping a binding left with no members). Every other binding, the etag and the version stay.
+fn edit_policy(policy: &mut J, role: &str, member: &str, add: bool) {
+    let obj = match policy.as_object_mut() {
+        Some(o) => o,
+        None => return,
+    };
+    let bindings = obj.entry("bindings").or_insert_with(|| json!([]));
+    let Some(bs) = bindings.as_array_mut() else { return };
+    let plain = |b: &J| b.get("role").and_then(|r| r.as_str()) == Some(role) && b.get("condition").is_none_or(|c| c.is_null());
+    if add {
+        match bs.iter_mut().find(|b| plain(b)) {
+            Some(b) => {
+                if let Some(ms) = b.get_mut("members").and_then(|m| m.as_array_mut()) {
+                    ms.push(json!(member));
+                } else {
+                    b["members"] = json!([member]);
+                }
+            }
+            None => bs.push(json!({ "role": role, "members": [member] })),
+        }
+    } else {
+        for b in bs.iter_mut().filter(|b| plain(b)) {
+            if let Some(ms) = b.get_mut("members").and_then(|m| m.as_array_mut()) {
+                ms.retain(|m| m.as_str() != Some(member));
+            }
+        }
+        bs.retain(|b| !plain(b) || b.get("members").and_then(|m| m.as_array()).is_some_and(|m| !m.is_empty()));
     }
 }
 
@@ -569,7 +678,10 @@ fn precheck(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &pname, s));
         }
-        let (status, seen) = observe_with(&result, None, exists_path(c).as_deref())?;
+        let (status, seen) = match c.get("member_of").and_then(crate::plan::member_of) {
+            Some((role, member)) => crate::plan::observe_member(&result, &role, &member),
+            None => observe_with(&result, None, exists_path(c).as_deref())?,
+        };
         match seen {
             Some("absent") => absent.push(what),
             Some(_) => {
@@ -646,6 +758,9 @@ fn run_wait(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies
         let result = read_retrying(world, idx, l, body, &args)?;
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &name, s));
+        }
+        if let Some((role, member)) = step.get("member_of").and_then(crate::plan::member_of) {
+            return Ok(crate::plan::observe_member(&result, &role, &member));
         }
         let (status, mut observed) = observe_with(&result, readiness.as_ref(), exists_path(step).as_deref())?;
         // Readiness read from the resource's document (2026-12-15): the probe says it exists, the
@@ -1471,5 +1586,123 @@ mod tests {
         let out = render_arg(&a, "s12/secret-version", &BTreeMap::new(), &mut uses).unwrap();
         assert!(uses);
         assert_eq!(out, s(r#"{"payload":{"data":"{{secret:serving-s12|base64}}"}}"#));
+    }
+
+    // ------------------------------------------------------------ IAM bindings (2026-12-17)
+
+    fn policy_step(f: &Fixture, action: &str) -> J {
+        json!({ "label": "s14/bind", "target": f.user, "args": [s("proj"), { "kind": "variant", "tag": "LaterJson", "payload": s("{{policy-edit}}") }],
+                "refinements": [{ "kind": "ensures", "resource": res("project-binding", "x"), "state": if action == "add" { "exists" } else { "absent" } }],
+                "policy_edit": { "read": { "target": f.get, "args": [s("proj")] }, "action": action,
+                                 "role": s("roles/owner"), "member": s("serviceAccount:a@p") } })
+    }
+
+    fn just(doc: &J) -> J {
+        json!({ "kind": "variant", "tag": "Just", "payload": s(&doc.to_string()) })
+    }
+
+    #[test]
+    fn adding_a_binding_keeps_every_other_binding_and_the_etag() {
+        let f = fixture();
+        let written: Mutex<Vec<J>> = Mutex::new(vec![]);
+        let call = |body: &J, args: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(body).as_str() {
+                "get" => just(&json!({ "version": 1, "etag": "E1", "bindings": [
+                    { "role": "roles/viewer", "members": ["user:x@y"] },
+                    { "role": "roles/owner", "members": ["user:o@y"], "condition": { "expression": "true" } } ] })),
+                _ => {
+                    written.lock().unwrap().push(serde_json::from_str(args[1]["value"].as_str().unwrap()).unwrap());
+                    http(200, "{}")
+                }
+            })
+        };
+        let rep = run_plan(&one_step(policy_step(&f, "add")), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        let w = written.lock().unwrap();
+        let p = &w[0]["policy"];
+        assert_eq!(p["etag"], "E1");
+        assert_eq!(p["bindings"].as_array().unwrap().len(), 3, "viewer and the conditional owner stay; a plain owner binding is added: {p}");
+        assert!(crate::plan::policy_holds(p, "roles/owner", "serviceAccount:a@p"));
+        assert!(crate::plan::policy_holds(p, "roles/viewer", "user:x@y"));
+    }
+
+    #[test]
+    fn a_member_already_holding_the_role_is_not_written_again() {
+        let f = fixture();
+        let writes = AtomicU64::new(0);
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(body).as_str() {
+                "get" => just(&json!({ "etag": "E", "bindings": [{ "role": "roles/owner", "members": ["serviceAccount:a@p"] }] })),
+                _ => {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    http(200, "{}")
+                }
+            })
+        };
+        let rep = run_plan(&one_step(policy_step(&f, "add")), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert!(rep.steps[0].detail.contains("already holds it"), "{}", rep.steps[0].detail);
+    }
+
+    #[test]
+    fn a_write_that_loses_to_a_concurrent_change_reads_again() {
+        let f = fixture();
+        let reads = AtomicU64::new(0);
+        let written: Mutex<Vec<J>> = Mutex::new(vec![]);
+        let call = |body: &J, args: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(body).as_str() {
+                "get" => {
+                    // The second read sees someone else's new binding and a new etag.
+                    let n = reads.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 { just(&json!({ "etag": "E1", "bindings": [] })) }
+                    else { just(&json!({ "etag": "E2", "bindings": [{ "role": "roles/editor", "members": ["user:z@y"] }] })) }
+                }
+                _ => {
+                    let b: J = serde_json::from_str(args[1]["value"].as_str().unwrap()).unwrap();
+                    let stale = b["policy"]["etag"] == "E1";
+                    written.lock().unwrap().push(b);
+                    if stale { http(409, "{}") } else { http(200, "{}") }
+                }
+            })
+        };
+        let rep = run_plan(&one_step(policy_step(&f, "add")), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        let w = written.lock().unwrap();
+        assert_eq!(w.len(), 2);
+        assert!(crate::plan::policy_holds(&w[1]["policy"], "roles/editor", "user:z@y"), "the other writer's binding survives");
+        assert!(rep.steps[0].detail.contains("(attempt 2)"), "{}", rep.steps[0].detail);
+    }
+
+    #[test]
+    fn removing_a_binding_takes_out_only_that_member() {
+        let f = fixture();
+        let written: Mutex<Vec<J>> = Mutex::new(vec![]);
+        let call = |body: &J, args: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(body).as_str() {
+                "get" => just(&json!({ "etag": "E", "bindings": [
+                    { "role": "roles/owner", "members": ["serviceAccount:a@p", "user:o@y"] },
+                    { "role": "roles/viewer", "members": ["serviceAccount:a@p"] } ] })),
+                _ => {
+                    written.lock().unwrap().push(serde_json::from_str(args[1]["value"].as_str().unwrap()).unwrap());
+                    http(200, "{}")
+                }
+            })
+        };
+        let rep = run_plan(&one_step(policy_step(&f, "remove")), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        let p = &written.lock().unwrap()[0]["policy"];
+        assert!(!crate::plan::policy_holds(p, "roles/owner", "serviceAccount:a@p"));
+        assert!(crate::plan::policy_holds(p, "roles/owner", "user:o@y"));
+        assert!(crate::plan::policy_holds(p, "roles/viewer", "serviceAccount:a@p"), "the same member in another role stays");
+    }
+
+    #[test]
+    fn a_conditional_binding_does_not_count_as_holding_the_role() {
+        let doc = json!({ "bindings": [{ "role": "roles/owner", "members": ["user:a@b"], "condition": { "expression": "false" } }] });
+        assert!(!crate::plan::policy_holds(&doc, "roles/owner", "user:a@b"));
+        assert_eq!(crate::plan::observe_member(&just(&doc), "roles/owner", "user:a@b").1, Some("absent"));
+        let doc = json!({ "bindings": [{ "role": "roles/owner", "members": ["user:a@b"] }] });
+        assert_eq!(crate::plan::observe_member(&just(&doc), "roles/owner", "user:a@b").1, Some("ready"));
     }
 }

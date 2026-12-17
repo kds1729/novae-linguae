@@ -269,6 +269,35 @@ pub fn document_of(result: &J) -> Option<J> {
 }
 
 /// Whether `path` (object keys, or array indices as decimal segments) leads somewhere in `doc`.
+/// An IAM policy document holds `member` in `role` (2026-12-17): a binding with that role and no
+/// condition lists the member. A conditional binding does not count: it grants only sometimes.
+pub fn policy_holds(doc: &J, role: &str, member: &str) -> bool {
+    doc.get("bindings").and_then(|b| b.as_array()).is_some_and(|bs| {
+        bs.iter().any(|b| {
+            b.get("role").and_then(|r| r.as_str()) == Some(role)
+                && b.get("condition").is_none_or(|c| c.is_null())
+                && b.get("members").and_then(|m| m.as_array()).is_some_and(|ms| ms.iter().any(|m| m.as_str() == Some(member)))
+        })
+    })
+}
+
+/// A `member_of` declaration's role and member, once grounded (`{"role": <string value>, "member":
+/// <string value>}`).
+pub fn member_of(m: &J) -> Option<(String, String)> {
+    let text = |k: &str| m.get(k).and_then(|v| v.get("value").or(Some(v))).and_then(|v| v.as_str()).map(String::from);
+    Some((text("role")?, text("member")?))
+}
+
+/// Observe one IAM binding through its policy document: `ready` when the member holds the role,
+/// `absent` when the policy reads without it, no observation when the policy does not read.
+pub fn observe_member(result: &J, role: &str, member: &str) -> (i64, Option<&'static str>) {
+    match document_of(result) {
+        Some(doc) if policy_holds(&doc, role, member) => (200, Some("ready")),
+        Some(_) => (200, Some("absent")),
+        None => (0, None),
+    }
+}
+
 pub fn path_present(doc: &J, path: &[J]) -> bool {
     let mut cur = doc;
     for seg in path {
