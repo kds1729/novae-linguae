@@ -439,12 +439,35 @@ fn run_op(
     let is_delete = !refs.is_empty() && refs.iter().all(|r| r.get("kind").and_then(|k| k.as_str()) == Some("ensures") && r.get("state").and_then(|k| k.as_str()) == Some("absent"));
     let has_precheck = step.get("precheck").and_then(|p| p.as_array()).is_some_and(|p| !p.is_empty());
     let repeatable = has_precheck || is_delete || step.get("idempotent").and_then(|v| v.as_bool()) == Some(true);
+    // A serving's generated secret must be all old or all new (2026-12-17: a run that stopped after storing
+    // a password, re-run, stored nothing new and gave the ConfigMap a fresh password). A step that would use
+    // a fresh value where an earlier run's is kept, or the reverse, stops the run.
+    let split = |mine: &str, other: &str| -> Result<()> {
+        if !uses_secret {
+            return Ok(());
+        }
+        let n = secret_name(l);
+        let mut m = secrets.lock().unwrap_or_else(|p| p.into_inner());
+        if m.contains_key(&format!("#{other}:{n}")) {
+            return Err(anyhow!(
+                "secret-split: {l} — {n}'s generated secret was kept from an earlier run by one step and made anew by another; scrub this serving and provision again"
+            ));
+        }
+        m.insert(format!("#{mine}:{n}"), String::new());
+        Ok(())
+    };
     let mut attempt = 1;
     loop {
         if let Some(found) = precheck(step, idx, l, records, bodies, world)? {
+            if attempt == 1 {
+                split("kept", "fresh")?;
+            }
             let outs = read_outputs(step, l, &name, Some(&found.1), " (skipped: read from the probe)")?;
             let after = if attempt > 1 { format!(" (attempt {attempt}: an earlier attempt made it)") } else { String::new() };
             return Ok((format!("skipped — {} exists and matches{after}", found.0), outs));
+        }
+        if attempt == 1 {
+            split("fresh", "kept")?;
         }
         let called = (world.call)(body, &args, &in_force);
         report_network_retries(world, idx, l);
@@ -1723,4 +1746,23 @@ mod tests {
         let doc = json!({ "bindings": [{ "role": "roles/owner", "members": ["user:a@b"] }] });
         assert_eq!(crate::plan::observe_member(&just(&doc), "roles/owner", "user:a@b").1, Some("ready"));
     }
+
+    #[test]
+    fn a_secret_kept_by_one_step_and_made_anew_by_another_stops_the_run() {
+        let f = fixture();
+        // Step 1 stores the secret and already stands (skipped); step 2 would use a fresh one.
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(if which(body) == "get" { http(200, "{}") } else { http(200, "{}") })
+        };
+        let store = json!({ "label": "s1/store", "target": f.create, "args": [s("p"), { "kind": "variant", "tag": "LaterJson", "payload": s(r#"{"data":"{{secret}}"}"#) }],
+            "refinements": [{ "kind": "ensures", "resource": res("db", "stored"), "state": "exists" }],
+            "precheck": [{ "resource": res("db", "stored"), "probe": { "target": f.get, "args": [s("stored")] } }] });
+        let usee = json!({ "label": "s1/use", "target": f.user, "args": [s("db"), { "kind": "variant", "tag": "LaterJson", "payload": s(r#"{"pw":"{{secret}}"}"#) }],
+            "refinements": [] });
+        let plan = json!({ "kind": "plan", "schema_version": "0.1.0", "assume": [], "steps": [store, usee], "waves": [[0], [1]] });
+        let rep = run_plan(&plan, &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(!rep.ok());
+        assert!(rep.first_failure().unwrap().detail.starts_with("secret-split"), "{:?}", rep.steps);
+    }
 }
+
