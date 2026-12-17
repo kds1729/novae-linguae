@@ -190,6 +190,10 @@
                           "integer"
                         ]
                       }
+                    },
+                    "secret": {
+                      "type": "boolean",
+                      "description": "The executor keeps this value in the run's memory only (never in its report or receipt); later JSON bodies receive it as a secret placeholder. Not read by the checker."
                     }
                   }
                 }

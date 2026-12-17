@@ -103,7 +103,7 @@
         "idempotent": { "type": "boolean", "description": "Repeating the call gives the same result (a whole-policy write on a resource the dish owns, for one): the kitchen may repeat it after a transient network failure or a 408/429/5xx answer (2026-12-17). Absent: a step with no pre-check is never repeated." },
         "outputs": {
           "type": "array",
-          "items": { "type": "object", "required": ["name", "path"], "additionalProperties": false, "properties": { "name": { "$ref": "common.schema.json#/$defs/kebab_name" }, "path": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "A path into the operation's result value (a `Just` payload is entered implicitly; a JSON-string result is parsed)." } } },
+          "items": { "type": "object", "required": ["name", "path"], "additionalProperties": false, "properties": { "name": { "$ref": "common.schema.json#/$defs/kebab_name" }, "path": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "A path into the operation's result value (a `Just` payload is entered implicitly; a JSON-string result is parsed)." }, "secret": { "type": "boolean", "description": "Added 2026-12-17: the value (a key read from Secret Manager) is kept only in the run's memory; later steps use it inside JSON bodies, where it travels as a `{{secret:…}}` placeholder; it never enters the plan, the receipt or a trace's arguments." } } },
           "description": "Named values this step yields for later bindings and for the dish's outputs."
         }
       }

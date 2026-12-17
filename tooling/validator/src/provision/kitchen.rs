@@ -162,6 +162,25 @@ fn json_escape(s: &str) -> String {
 /// Render one argument for the live call: plain values as themselves; `Later` from an earlier
 /// output; `LaterJson` with its placeholders filled; `Secret` as the symbolic placeholder.
 fn render_arg(a: &J, label: &str, outputs: &BTreeMap<String, BTreeMap<String, J>>, uses_secret: &mut bool) -> Result<J> {
+    render_arg_kept(a, label, outputs, &BTreeMap::new(), uses_secret, &mut Vec::new())
+}
+
+/// The secret store's name for a secret output (2026-12-17).
+fn kept_name(r: &str) -> String {
+    format!("output-{r}")
+}
+
+/// `render_arg`, with the run's secret outputs: a `{{<label>.<output>}}` naming one renders as a
+/// `{{secret:…}}` placeholder (the value never enters the args, the plan or the receipt) and its
+/// name is added to `needed`, so the call has it in force.
+fn render_arg_kept(
+    a: &J,
+    label: &str,
+    outputs: &BTreeMap<String, BTreeMap<String, J>>,
+    kept: &BTreeMap<String, String>,
+    uses_secret: &mut bool,
+    needed: &mut Vec<String>,
+) -> Result<J> {
     let lookup = |r: &str| -> Result<J> {
         let (l, o) = r.rsplit_once('.').ok_or_else(|| anyhow!("{label}: `{r}` is not <label>.<output>"))?;
         outputs
@@ -172,7 +191,13 @@ fn render_arg(a: &J, label: &str, outputs: &BTreeMap<String, BTreeMap<String, J>
     };
     match crate::plan::run_time_tag(a) {
         None => Ok(a.clone()),
-        Some("Later") => lookup(a.pointer("/payload/value").and_then(|v| v.as_str()).unwrap_or("")),
+        Some("Later") => {
+            let r = a.pointer("/payload/value").and_then(|v| v.as_str()).unwrap_or("");
+            if kept.contains_key(&kept_name(r)) {
+                return Err(anyhow!("{label}: `{r}` is a secret output; it can be used only inside a JSON body"));
+            }
+            lookup(r)
+        }
         Some("Secret") => {
             *uses_secret = true;
             Ok(json!({ "kind": "string", "value": format!("{{{{secret:{}}}}}", secret_name(label)) }))
@@ -186,7 +211,10 @@ fn render_arg(a: &J, label: &str, outputs: &BTreeMap<String, BTreeMap<String, J>
                 rest = &rest[i + 2..];
                 let j = rest.find("}}").ok_or_else(|| anyhow!("{label}: unterminated placeholder in a LaterJson template"))?;
                 let inner = &rest[..j];
-                if inner == "secret" {
+                if kept.contains_key(&kept_name(inner)) {
+                    out.push_str(&format!("{{{{secret:{}}}}}", kept_name(inner)));
+                    needed.push(kept_name(inner));
+                } else if inner == "secret" {
                     *uses_secret = true;
                     out.push_str(&format!("{{{{secret:{}}}}}", secret_name(label)));
                 } else if inner == "secret|base64" {
@@ -376,7 +404,18 @@ pub fn run_plan(
         };
         for (i, result) in results {
             match result {
-                Ok((detail, outs)) => {
+                Ok((detail, mut outs)) => {
+                    // A secret output (2026-12-17: a key read from Secret Manager) goes to the run's
+                    // secret store only: never into `outputs`, so never into the receipt.
+                    for o in steps[i].get("outputs").and_then(|o| o.as_array()).cloned().unwrap_or_default() {
+                        if o.get("secret").and_then(|v| v.as_bool()) == Some(true) {
+                            let n = o.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                            if let Some(v) = outs.remove(n) {
+                                let text = scalar_text(&v).unwrap_or_default();
+                                secrets.lock().unwrap_or_else(|p| p.into_inner()).insert(kept_name(&format!("{}.{n}", outcomes[i].label)), text);
+                            }
+                        }
+                    }
                     if !outs.is_empty() {
                         outputs.insert(outcomes[i].label.clone(), outs);
                     }
@@ -417,15 +456,17 @@ fn run_op(
         return run_policy_edit(step, pe, idx, l, &name, body, records, bodies, world);
     }
     let mut uses_secret = false;
+    let kept: BTreeMap<String, String> = secrets.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|(k, _)| k.starts_with("output-")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut needed = Vec::new();
     let args = step
         .get("args")
         .and_then(|a| a.as_array())
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|a| render_arg(a, l, outputs, &mut uses_secret))
+        .map(|a| render_arg_kept(a, l, outputs, &kept, &mut uses_secret, &mut needed))
         .collect::<Result<Vec<J>>>()?;
-    let mut in_force = Vec::new();
+    let mut in_force: Vec<(String, String)> = needed.iter().filter_map(|n| kept.get(n).map(|v| (n.clone(), v.clone()))).collect();
     if uses_secret {
         // One value per serving, shared by that serving's steps even when they run concurrently.
         let n = secret_name(l);
@@ -1763,6 +1804,34 @@ mod tests {
         let rep = run_plan(&plan, &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
         assert!(!rep.ok());
         assert!(rep.first_failure().unwrap().detail.starts_with("secret-split"), "{:?}", rep.steps);
+    }
+
+    #[test]
+    fn a_secret_output_reaches_the_call_but_never_the_report() {
+        let f = fixture();
+        let seen: Mutex<Vec<(Vec<J>, Vec<(String, String)>)>> = Mutex::new(vec![]);
+        let call = |body: &J, args: &[J], sec: &[(String, String)]| -> Result<J> {
+            Ok(match which(body).as_str() {
+                "get" => http(200, r#"{"payload":{"data":"S0VZ"}}"#),
+                _ => {
+                    seen.lock().unwrap().push((args.to_vec(), sec.to_vec()));
+                    http(200, "{}")
+                }
+            })
+        };
+        let read = json!({ "label": "s1/read", "target": f.get, "args": [s("k")], "refinements": [],
+                           "outputs": [{ "name": "key", "path": ["payload", "data"], "secret": true }] });
+        let write = json!({ "label": "s1/write", "target": f.user,
+                            "args": [s("db"), { "kind": "variant", "tag": "LaterJson", "payload": s(r#"{"data":{"k":"{{s1/read.key}}"}}"#) }],
+                            "refinements": [] });
+        let plan = json!({ "kind": "plan", "schema_version": "0.1.0", "assume": [], "steps": [read, write], "waves": [[0], [1]] });
+        let rep = run_plan(&plan, &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        let seen = seen.lock().unwrap();
+        let body = seen[0].0[1]["value"].as_str().unwrap();
+        assert!(body.contains("{{secret:output-s1/read.key}}") && !body.contains("S0VZ"), "{body}");
+        assert_eq!(seen[0].1, vec![("output-s1/read.key".to_string(), "S0VZ".to_string())]);
+        assert!(!rep.outputs.contains_key("s1/read"), "{:?}", rep.outputs);
     }
 }
 
