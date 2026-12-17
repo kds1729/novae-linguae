@@ -400,6 +400,8 @@ impl<'a> Expander<'a> {
                 let (osid, fb) = self.wire_source(sid, &st(b, "name"), &st(b, "field"))?;
                 self.ground(&osid, &fb)?
             }
+            // The serving's generated secret is known only in the kitchen, and only there (2026-12-17).
+            Some("secret") => None,
             Some("operation-output") => match &self.source {
                 Source::Plan => None,
                 Source::Receipt(outs) => Some(
@@ -441,6 +443,11 @@ impl<'a> Expander<'a> {
     fn concat_template(&self, sid: &str, b: &J) -> Result<String> {
         let mut text = String::new();
         for part in arr(b, "parts") {
+            // A generated secret inside text (2026-12-17: a config file holding a password).
+            if part.get("kind").and_then(|k| k.as_str()) == Some("secret") {
+                text.push_str(if part.get("encoding").and_then(|e| e.as_str()) == Some("base64") { "{{secret|base64}}" } else { "{{secret}}" });
+                continue;
+            }
             match self.ground(sid, &part)? {
                 Some(v) => text.push_str(&scalar_string(&v)?),
                 None => text.push_str(&format!("{{{{{}}}}}", self.later_ref(sid, &part)?)),
@@ -1270,6 +1277,10 @@ mod tests {
         let later = json!({ "kind": "concat", "parts": [lit("x/"), { "kind": "operation-output", "operation": "net-insert", "output": "link" }] });
         assert_eq!(x.ground("s1", &later).unwrap(), None);
         assert_eq!(x.arg("s1", &later).unwrap(), json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("x/{{s1/net-insert.link}}") }));
+        // A generated secret inside text (a config file's password): a placeholder the kitchen fills.
+        let pw = json!({ "kind": "concat", "parts": [lit("requirepass "), { "kind": "secret", "generate": { "length": 32 } }, lit("\n")] });
+        assert_eq!(x.ground("s1", &pw).unwrap(), None);
+        assert_eq!(x.arg("s1", &pw).unwrap(), json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("requirepass {{secret}}\n") }));
     }
 
     #[test]
