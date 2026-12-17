@@ -261,9 +261,9 @@ fn substitute_oauth(value: &str) -> Result<String> {
 /// sending the placeholder text as a credential would be a silent auth failure).
 fn substitute_secrets(value: &str) -> Result<String> {
     if !value.contains("{{secret:") {
-        return Ok(value.to_string());
+        return encode_spans(value);
     }
-    EFFECTS.with(|e| {
+    let substituted = EFFECTS.with(|e| {
         let e = e.borrow();
         let mut out = String::new();
         let mut rest = value;
@@ -288,7 +288,35 @@ fn substitute_secrets(value: &str) -> Result<String> {
         }
         out.push_str(rest);
         Ok(out)
-    })
+    })?;
+    encode_spans(&substituted)
+}
+
+/// Opening and closing marks of a span the boundary base64-encodes after filling its secrets
+/// (2026-12-17: a JSON bundle holding a token, stored as Secret Manager `payload.data`). The marks
+/// are characters no JSON escaping touches, so they survive inside a JSON string.
+pub const B64_OPEN: &str = "\u{27e6}b64\u{27e7}";
+pub const B64_CLOSE: &str = "\u{27e6}/b64\u{27e7}";
+
+/// Replace every marked span by the base64 of its text. The span sits inside a JSON string, so
+/// its text is first read as that string's content (its quotes arrive escaped).
+fn encode_spans(value: &str) -> Result<String> {
+    if !value.contains(B64_OPEN) {
+        return Ok(value.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find(B64_OPEN) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + B64_OPEN.len()..];
+        let j = after.find(B64_CLOSE).ok_or_else(|| anyhow!("unterminated base64 span"))?;
+        let raw = &after[..j];
+        let text: String = serde_json::from_str(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string());
+        out.push_str(&base64::engine::general_purpose::STANDARD.encode(text.as_bytes()));
+        rest = &after[j + B64_CLOSE.len()..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Reset the effect sandbox (empty grant, empty trace, live mode).
@@ -3252,6 +3280,10 @@ mod tests {
         assert_eq!(super::substitute_secrets("Bearer {{secret:tok}}").unwrap(), "Bearer s3cr3t");
         assert_eq!(super::substitute_secrets("no placeholders").unwrap(), "no placeholders");
         assert_eq!(super::substitute_secrets(r#"{"data":"{{secret:tok|base64}}"}"#).unwrap(), r#"{"data":"czNjcjN0"}"#, "base64 of the value");
+        // A marked span: its JSON-string text, secrets filled, base64-encoded as a whole.
+        let doc = serde_json::json!({ "data": format!("{}{{\"token\":\"{{{{secret:tok}}}}\"}}{}", super::B64_OPEN, super::B64_CLOSE) }).to_string();
+        let got: serde_json::Value = serde_json::from_str(&super::substitute_secrets(&doc).unwrap()).unwrap();
+        assert_eq!(got["data"], base64::engine::general_purpose::STANDARD.encode(r#"{"token":"s3cr3t"}"#));
         let missing = super::substitute_secrets("{{secret:absent}}").unwrap_err().to_string();
         assert!(missing.contains("absent"), "{missing}");
         clear_effects();

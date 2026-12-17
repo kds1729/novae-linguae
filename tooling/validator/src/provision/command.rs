@@ -478,6 +478,24 @@ impl<'a> Expander<'a> {
                 J::Object(m)
             }
             Some("json-list") => J::Array(arr(b, "items").iter().map(|x| self.render_json(sid, x)).collect::<Result<_>>()?),
+            // The base64 of a value built at kitchen time (2026-12-17): its text between the boundary's
+            // marks. Known at plan time, it is encoded here.
+            Some("base64") => {
+                let inner = b.get("of").cloned().unwrap_or(J::Null);
+                let text = match inner.get("kind").and_then(|k| k.as_str()) {
+                    Some("json") | Some("json-list") => serde_json::to_string(&self.render_json(sid, &inner)?)?,
+                    _ => match self.render_json(sid, &inner)? {
+                        J::String(t) => t,
+                        other => other.to_string(),
+                    },
+                };
+                if text.contains("{{") {
+                    json!(format!("{}{text}{}", crate::interp::B64_OPEN, crate::interp::B64_CLOSE))
+                } else {
+                    use base64::Engine;
+                    json!(base64::engine::general_purpose::STANDARD.encode(text.as_bytes()))
+                }
+            }
             Some("secret") if b.get("encoding").and_then(|e| e.as_str()) == Some("base64") => json!("{{secret|base64}}"),
             Some("secret") => json!("{{secret}}"),
             Some("concat") => match self.ground(sid, b)? {
