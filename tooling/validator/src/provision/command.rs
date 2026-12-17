@@ -611,8 +611,12 @@ impl<'a> Expander<'a> {
                 let args = arr(r, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
                 let mut d = json!({ "class": r["class"], "serving": sid, "probe": r["probe"], "args": args, "ready_when": r["ready_when"], "limit_seconds": r["limit_seconds"] });
                 // A `ready_when` naming the resource (2026-12-16): its `equals` is a binding,
-                // grounded like the probe's args (key parts stay for the planner).
-                if let Some(eq) = r.pointer("/ready_when/equals").filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("concat")) {
+                // grounded like the probe's args (key parts stay for the planner). Any binding, not
+                // only a concat (2026-12-17): a whole-value input, e.g. a secret's resource name.
+                if let Some(eq) = r
+                    .pointer("/ready_when/equals")
+                    .filter(|e| matches!(e.get("kind").and_then(|k| k.as_str()), Some("concat" | "input" | "derive" | "lit")))
+                {
                     d["ready_when"]["equals"] = self.readiness_arg(sid, eq)?;
                 }
                 if let Some(i) = r.get("interval_seconds") {
@@ -1325,6 +1329,21 @@ mod tests {
         // Beside the key, a kitchen-time part cannot be waited on.
         let later = json!({ "kind": "concat", "parts": [key, { "kind": "operation-output", "operation": "o", "output": "x" }] });
         assert!(x.readiness_arg("s1", &later).err().unwrap().to_string().starts_with("readiness-concat"));
+    }
+
+    #[test]
+    fn a_readiness_equals_that_is_a_whole_input_is_grounded() {
+        // A run, 2026-12-17: a bare input reached the kitchen unground and stopped the run.
+        let mut s = one_serving();
+        s.recipe = json!({ "readiness": [
+            { "class": "network", "probe": "fn_get", "args": [input("project")], "limit_seconds": 60,
+              "ready_when": { "path": ["name"], "equals": input("network") } },
+            { "class": "subnet", "probe": "fn_get", "args": [], "limit_seconds": 60,
+              "ready_when": { "path": ["state"], "equals": sv("READY") } } ] });
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Plan };
+        let decls = x.readiness("s1").unwrap();
+        assert_eq!(decls[0]["ready_when"]["equals"], sv("vpc"));
+        assert_eq!(decls[1]["ready_when"]["equals"], sv("READY"), "a scalar stays as written");
     }
 
     #[test]
