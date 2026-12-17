@@ -31,7 +31,7 @@ record over the general `http` builtin (spec/expressiveness.md GW6), with no han
                     evolution/aws-sdk-poc — finding 11's family, one verb class over): the
                     synthesized `{}` example would contradict the description's own `required`
                     list, so no spec-derivable worked example exists; an operator-supplied body
-                    could be satisfiable but never observed (the gate is read-only by rule)
+                    can be observed with `--observe-arg <opId>.body=<json>` (2026-12-17)
     security     -> `http`/`bearer` -> an `Authorization: Bearer {{secret:NAME}}` header;
                     `apiKey` in `header` -> a `<name>: {{secret:NAME}}` header. apiKey in
                     query/cookie is REFUSED: a secret placeholder substitutes only inside a
@@ -80,8 +80,10 @@ record over the general `http` builtin (spec/expressiveness.md GW6), with no han
                     Where the description cannot CONSTRUCT the success call (a path parameter
                     names server state the spec can promise nothing about), the OPERATOR may
                     supply the arguments: `--observe-arg <opId>.<param>=<value>` widens the
-                    same gate to path-parameter GETs — read-only by rule (a mutating verb
-                    refuses: an observation must not create state during ingestion), unbound
+                    same gate to the operation the operator names, whatever its verb (a POST
+                    that only reads, such as `getIamPolicy`; a request body is bound as
+                    `<opId>.body`); the operator's naming it is the safeguard (2026-12-17: the
+                    GET-only rule was dropped), unbound
                     path parameters refuse naming what is missing, and a binding that touches
                     nothing refuses loudly, never silently. Schema promises shape, observation
                     supplies the value, operator supplies the arguments — three sources, one
@@ -716,7 +718,7 @@ def parse_observe_args(values):
     return out
 
 
-def _observed_call_args(base_url, by_kind, int_params, observe):
+def _observed_call_args(base_url, by_kind, int_params, observe, has_body=False):
     """Positional example args for an observation at OPERATOR-supplied values (the answer to
     gcp-sdk-poc open question 1: the description cannot name server state, but the operator
     can). Same positional order as the record's parameters (base, path, query, header). Every
@@ -724,6 +726,8 @@ def _observed_call_args(base_url, by_kind, int_params, observe):
     and header bindings override the spec-derived defaults. Returns (args, None) or
     (None, refusal_reason) — a binding that cannot be honored refuses, never guesses."""
     declared = {p["name"] for kind in ("path", "query", "header") for p in by_kind[kind]}
+    if has_body:
+        declared.add("body")
     unknown = sorted(set(observe) - declared)
     if unknown:
         return None, ("binding names no declared required parameter: "
@@ -747,6 +751,13 @@ def _observed_call_args(base_url, by_kind, int_params, observe):
             args.append({"kind": "string", "value": observe.get(name, "hello world")})
     for p in by_kind["header"]:
         args.append({"kind": "string", "value": observe.get(p["name"], "gw10-client")})
+    if has_body:
+        # A request body is caller data the description cannot supply: the operator binds it
+        # (`<opId>.body=<json>`), or there is no observation.
+        if "body" not in observe:
+            return None, ("the operation declares a request body — bind it with "
+                          "--observe-arg <opId>.body=<json> (caller data an observation must not invent)")
+        args.append({"kind": "string", "value": observe["body"]})
     return args, None
 
 
@@ -977,23 +988,21 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
     obs_args = None
     observe_status = None
     if observe is not None:
-        # Read-only by rule: an observation must not create state during ingestion — only GET is
-        # eligible (a HEAD carries no body to project); unbound path parameters and stray
-        # bindings refuse with the reason; nothing is ever guessed. The one exception is the
-        # absent-name DELETE, which may bind its PARENT path parameters (see
-        # _absent_delete_bindings): the observation stays effect-free.
+        # The operator's choice is the safeguard (2026-12-17): only an operation named with
+        # --observe-arg is observed, at arguments the operator supplies, whatever its verb. The
+        # verb was a stand-in for "has no side effects" and a poor one: Google's `getIamPolicy`
+        # is a POST that only reads. Unbound path parameters, an unbound request body and stray
+        # bindings refuse with the reason; nothing is ever guessed. The absent-name DELETE keeps
+        # its own rule: it may bind only its PARENT path parameters (_absent_delete_bindings).
         if verb == "DELETE" and observe_absent_delete:
             observe_status = _absent_delete_bindings(by_kind, observe, path)
-        elif verb != "GET":
-            observe_status = ("observation-sourced examples are read-only — a live "
-                              f"`{verb}` during ingestion would "
-                              + ("carry no body to project" if verb == "HEAD"
-                                 else "mutate server state") + " (GET only)")
-        elif has_body or mp_parts:
-            observe_status = ("the operation declares a request body — caller data an "
-                              "observation must not invent")
+        elif verb == "HEAD":
+            observe_status = "a HEAD carries no body to project"
+        elif mp_parts:
+            observe_status = ("the operation takes a multipart form — not observable with "
+                              "operator bindings yet")
         else:
-            obs_args, obs_why = _observed_call_args(base_url, by_kind, int_params, observe)
+            obs_args, obs_why = _observed_call_args(base_url, by_kind, int_params, observe, has_body)
             observe_status = "consumed" if obs_args is not None else obs_why
 
     # FINDING 11 (evolution/gcp-sdk-poc): the absent-name convention asserts the DOCUMENTED
@@ -1132,7 +1141,7 @@ def build_operation(spec, base_url, path, verb, op, shared_params, global_securi
                 notes.append("declared response schema not projected — only a bodyless GET "
                              "without path parameters has a spec-constructible success call; "
                              "operator-supplied arguments can observe one "
-                             "(--observe-arg <opId>.<param>=<value>, GET only)")
+                             "(--observe-arg <opId>.<param>=<value>)")
             elif s_schema.get("type") != "object" and not s_schema.get("properties"):
                 notes.append("declared response schema not projected — this increment "
                              "projects object documents only")
@@ -1731,8 +1740,9 @@ def main(argv=None):
                          "the server state the description cannot, AND supplies the status "
                          "record's worked example (the documented success becomes reachable — "
                          "finding 11's constructive half). Repeatable; the rightmost dot before "
-                         "`=` splits opId from param. Read-only by rule — a mutating verb, an "
-                         "unbound path parameter, or a binding that touches nothing refuses "
+                         "`=` splits opId from param. Any verb: the operator naming the operation "
+                         "is the safeguard; a request body is bound as <opId>.body=<json>. An "
+                         "unbound path parameter or body, or a binding that touches nothing, refuses "
                          "with the reason; the one exception is an --observe-absent-delete "
                          "DELETE, which may bind its PARENT path parameters (project, "
                          "location) while its last one, the resource's own name, stays absent. "

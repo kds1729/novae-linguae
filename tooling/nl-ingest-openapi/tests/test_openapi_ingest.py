@@ -915,9 +915,9 @@ class ObserveArgTest(unittest.TestCase):
                             "--records", tmp], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_mutating_verb_refuses(self):
-        # Read-only by rule (open question 2): an observation must not create server state
-        # during ingestion. The refusal happens before any artifact or live call.
+    def test_a_body_verb_needs_its_body_bound(self):
+        # Any verb may be observed (2026-12-17), but a request body is caller data: without a
+        # body binding the observation refuses, before any artifact or live call.
         spec = self._spec("http://127.0.0.1:1", {
             "put": {"operationId": "putItem",
                     "parameters": [{"name": "name", "in": "path", "required": True,
@@ -929,8 +929,37 @@ class ObserveArgTest(unittest.TestCase):
                                               "type": "object"}}}}}}})
         tmp, code = self._main(spec, ["--verify-against", "http://127.0.0.1:1",
                                       "--observe-arg", "putItem.name=x"])
-        self.assertIn("read-only", str(code))
+        self.assertIn("bind it with --observe-arg <opId>.body", str(code))
         self.assertEqual(list(Path(tmp).glob("*.v0.2.json")), [])
+
+    def test_a_named_post_that_reads_is_observed_with_its_body(self):
+        # The case that ended the GET-only rule: a POST that only reads (Google's getIamPolicy)
+        # is observed once at the operator's arguments and body, and its document projected.
+        import urllib.request
+        req = urllib.request.Request(f"{self.base}/items/oq3-policy",
+                                     data=b'{"kind": "policy"}', method="PUT",
+                                     headers={"Authorization": "Bearer test-token"})
+        urllib.request.urlopen(req, timeout=5)
+        op = {"operationId": "readItem",
+              "parameters": [{"name": "name", "in": "path", "required": True,
+                              "schema": {"type": "string"}}],
+              "requestBody": {"required": True, "content": {
+                  "application/json": {"schema": {"type": "object"}}}},
+              "responses": {"200": {"description": "the stored item",
+                                    "content": {"application/json": {"schema": {
+                                        "type": "object",
+                                        "properties": {"kind": {"type": "string"}},
+                                        "required": ["kind"]}}}}}}
+        tmp, code = self._main(self._spec(self.base, {"put": op}),
+                               ["--verify-against", self.base,
+                                "--observe-arg", "readItem.name=oq3-policy",
+                                "--observe-arg", 'readItem.body={"kind": "policy"}'])
+        self.assertEqual(code, 0)
+        body_rec = json.load(open(Path(tmp) / "readitembody.v0.2.json"))
+        ex = body_rec["examples"][0]
+        self.assertEqual(ex["args"][-1], {"kind": "string", "value": '{"kind": "policy"}'})
+        self.assertEqual(ex["result"]["tag"], "Just")
+        self.assertEqual(body_rec["signature"]["effects"], ["net.write"], "the verb still decides the effect")
 
     def test_unbound_path_parameter_refuses(self):
         op = self._get_item_op(extra_params=[{"name": "verbose", "in": "query",

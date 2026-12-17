@@ -63,14 +63,16 @@ example and a schema takes the example path.
 the answer to `evolution/gcp-sdk-poc` open questions 1 and 2) widen the same gate to the case the
 constructibility rule excludes: a **path parameter names server state** the description can promise
 nothing about, so no worked example is derivable from the spec alone — but the *operator* can name
-it. With a binding, a **GET** operation's schema-derived projections materialize through the
+it. With a binding, the named operation's schema-derived projections materialize through the
 ordinary observation gate at the supplied arguments: same single execution, same trace-attached
 offline-replayable example, same held-to-the-declared-shape check — and the operator's values are
 visible in the record's example, so the artifact says exactly where its knowledge came from
-(schema = shape, observation = value, operator = arguments). The gate stays **read-only by rule**:
-a mutating verb refuses (an observation must not create state during ingestion), a verb declaring a
-request body refuses (caller data an observation must not invent), a `HEAD` refuses (no body to
-project), an unbound path parameter refuses naming what is missing, and a binding that touches
+(schema = shape, observation = value, operator = arguments). **Any verb** may be observed: the
+operator naming the operation is the safeguard (2026-12-17: the gate was GET-only, which refused
+Google's `getIamPolicy`, a POST that only reads). A request body is caller data, so the operator binds
+it (`<opId>.body=<json>`) or the observation refuses; a `HEAD` refuses (no body to project); an
+unbound path parameter refuses naming what is missing; the record's effect still follows the verb
+(a POST is `net.write`); and a binding that touches
 nothing — an unknown operationId or unknown parameter — refuses loudly *before* any artifact is
 written or any live call is made. (A binding on a GET whose example *was* spec-derivable is simply
 consumed: the leaf example takes the operator's arguments and asserts the now-reachable documented
@@ -116,7 +118,7 @@ verified-by-default exactly like a hand-authored one. The in-repo
 [`tooling/fake-service`](../fake-service/) is a reference service to verify against. **Every
 documented example runs, mutating verbs included** (a `POST /order` with a documented `200` is
 sent, once): point `--verify-against` at an emulator or a sandbox, not at production — the
-*observation* gate is read-only by rule (below), the *example* gate is not, because the
+*observation* gate runs only what the operator names (below), the *example* gate runs everything, because the
 documented example is the description's own claim about that call. **`--verify-against` is the
 examples' base**: the records' first argument and what every gate calls — the description's own
 `servers[0].url` is not called when the two differ (the emulator serves the description's paths at
@@ -199,8 +201,8 @@ admit **1 of 81** operations even once that is compensated for (so every leaf re
 creating real resources during ingestion, and every record comes out with empty `refinements`
 because descriptions carry no pre/postconditions. It also documents the two defects that run
 surfaced. Three of those boundaries are since answered in-tree: `--observe-arg` (operator-supplied
-observation arguments, read-only by rule — above) takes the constructibility and read-only-gate
-limits, so a `GET` with path parameters projects its declared response body wherever the operator
+observation arguments, any verb since 2026-12-17 — above) takes the constructibility and read-only-gate
+limits, so an operation with path parameters projects its declared response body wherever the operator
 can name the state; **`--observe-absent-delete`** (gcp proposal 02, accepted) takes the
 mutating-verb half of the read-only limit for the one call that is provably effect-free — the
 DELETE at a probe-verified-absent name — recovering the verb finding 11's refusal removed; and
