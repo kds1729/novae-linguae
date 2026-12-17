@@ -704,6 +704,11 @@ fn read_outputs(step: &J, l: &str, name: &str, doc: Option<&J>, note: &str) -> R
     for o in step.get("outputs").and_then(|o| o.as_array()).cloned().unwrap_or_default() {
         let oname = o.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let path = o.get("path").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+        // A secret output of a step skipped as standing is simply unknown (2026-12-17: a minted token is
+        // returned only once). A later step that needs it fails by name, as `missing-output`.
+        if !note.is_empty() && o.get("secret").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
         let doc = doc.ok_or_else(|| anyhow!("output-missing: {l} ({name}) declares output `{oname}` but returned no JSON body{note}"))?;
         let v = walk(doc, &path)
             .and_then(json_scalar_value)
