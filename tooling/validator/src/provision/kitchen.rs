@@ -544,7 +544,11 @@ fn run_op(
                 if attempt > 1 && is_delete && status == Some(404) {
                     return Ok((format!("{name} answered 404{note}: already absent (an earlier attempt deleted it)"), BTreeMap::new()));
                 }
-                if !(transient_status(status) && repeatable && attempt < crate::interp::NETWORK_ATTEMPTS) {
+                // 409 on a create with a pre-check (2026-12-17): Cloud SQL answers 409 both for "exists" and
+                // for "another operation is in progress on the instance". The pre-check, run again first,
+                // tells them apart; the wait between attempts is longer, to outlast that other operation.
+                let busy = status == Some(409) && has_precheck && attempt < CONFLICT_ATTEMPTS;
+                if !(busy || (transient_status(status) && repeatable && attempt < crate::interp::NETWORK_ATTEMPTS)) {
                     return Err(anyhow!("step-failed: {l} ({name}) answered {shown}{note}"));
                 }
                 format!("answered {shown}")
@@ -663,6 +667,10 @@ fn edit_policy(policy: &mut J, role: &str, member: &str, add: bool) {
         bs.retain(|b| !plain(b) || b.get("members").and_then(|m| m.as_array()).is_some_and(|m| !m.is_empty()));
     }
 }
+
+/// Attempts for a create that answered 409 while its resource is still absent (another operation in
+/// progress): backoff 1, 2, 4 … 32 s, about two and a half minutes in all.
+const CONFLICT_ATTEMPTS: u32 = 10;
 
 /// Statuses a client repeats (Google's retry guidance): request timeout, too many requests, and
 /// the server errors that say "try again".
@@ -1876,6 +1884,32 @@ mod tests {
         plan["assume"] = json!([{ "resource": res("db", "db"), "state": "exists" }]);
         let rep = run_plan(&plan, &f.records, &f.bodies, true, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
         assert!(rep.first_failure().unwrap().detail.contains("credentials"), "{:?}", rep.steps);
+    }
+
+    #[test]
+    fn a_create_answering_409_while_absent_is_tried_again_and_skipped_once_it_stands() {
+        let f = fixture();
+        let creates = AtomicU64::new(0);
+        let gets = AtomicU64::new(0);
+        let call = |body: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            Ok(match which(body).as_str() {
+                "create" => {
+                    // Busy twice (another operation in progress), then accepted.
+                    if creates.fetch_add(1, Ordering::SeqCst) < 2 { http(409, "{}") } else { http(200, "{}") }
+                }
+                _ => {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    http(404, "{}")
+                }
+            })
+        };
+        let step = json!({ "label": "s1/create", "target": f.create, "args": [s("proj"), s("{}")],
+            "refinements": [{ "kind": "ensures", "resource": res("db", "db"), "state": "exists" }],
+            "precheck": [{ "resource": res("db", "db"), "probe": { "target": f.get, "args": [s("db")] } }] });
+        let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.ok(), "{:?}", rep.steps);
+        assert_eq!(creates.load(Ordering::SeqCst), 3);
+        assert_eq!(gets.load(Ordering::SeqCst), 3, "the pre-check runs before every attempt");
     }
 }
 
