@@ -617,8 +617,10 @@ pub fn read_retrying(world: &World, idx: usize, l: &str, body: &J, args: &[J]) -
     loop {
         let r = (world.call)(body, args, &[]);
         report_network_retries(world, idx, l);
+        // A failure before sending has already had the transport's attempts: it stands (2026-12-17: an
+        // unreachable endpoint made every probe take 25 connect timeouts).
         let why = match &r {
-            Err(e) if crate::interp::transient_network(e).is_some() => e.to_string(),
+            Err(e) if crate::interp::transient_network(e).is_some_and(|t| t.sent) => e.to_string(),
             Ok(v) if transient_status(decode_result(v).0) => format!("answered {}", decode_result(v).0.unwrap_or(0)),
             _ => return r,
         };
@@ -1543,6 +1545,20 @@ mod tests {
         let rep = run_plan(&one_step(step), &f.records, &f.bodies, false, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
         assert!(rep.ok(), "{:?}", rep.steps);
         assert!(rep.steps[0].detail.contains("already absent"), "{}", rep.steps[0].detail);
+    }
+
+    #[test]
+    fn a_read_the_transport_already_retried_is_not_retried_again() {
+        let f = fixture();
+        let n = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            n.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::Error::new(crate::interp::TransientNetwork { sent: false, message: "connect: timed out (after 5 attempts)".into() }))
+        };
+        let w = World::new(&call, &quiet_sleep, &fixed_secret);
+        assert!(read_retrying(&w, 0, "x", &json!({}), &[]).is_err());
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let _ = f;
     }
 
     #[test]
