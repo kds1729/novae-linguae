@@ -219,7 +219,7 @@ fn oauth_token(name: &str) -> Result<String> {
     let (status, body) = http_roundtrip("POST", &cfg.token_url, &headers, Some(&form))
         .with_context(|| format!("oauth token exchange for `{name}` at {}", cfg.token_url))?;
     if status != 200 {
-        bail!("oauth token endpoint for `{name}` answered {status}: {}", &body[..body.len().min(200)]);
+        bail!("oauth token endpoint for `{name}` answered {status}: {}", body.chars().take(200).collect::<String>());
     }
     let parsed: J = serde_json::from_str(&body)
         .map_err(|e| anyhow!("oauth token endpoint for `{name}` returned non-JSON: {e}"))?;
@@ -261,9 +261,9 @@ fn substitute_oauth(value: &str) -> Result<String> {
 /// sending the placeholder text as a credential would be a silent auth failure).
 fn substitute_secrets(value: &str) -> Result<String> {
     if !value.contains("{{secret:") {
-        return Ok(value.to_string());
+        return encode_spans(value);
     }
-    EFFECTS.with(|e| {
+    let substituted = EFFECTS.with(|e| {
         let e = e.borrow();
         let mut out = String::new();
         let mut rest = value;
@@ -273,8 +273,14 @@ fn substitute_secrets(value: &str) -> Result<String> {
             let Some(end) = after.find("}}") else {
                 bail!("unterminated {{{{secret:...}}}} placeholder in header value");
             };
-            let name = &after[..end];
+            // `{{secret:NAME|base64}}` (2026-12-17): the value base64-encoded, for an API that
+            // takes secret bytes that way (Secret Manager's `payload.data`).
+            let (name, b64) = match after[..end].strip_suffix("|base64") {
+                Some(n) => (n, true),
+                None => (&after[..end], false),
+            };
             match e.secrets.get(name) {
+                Some(v) if b64 => out.push_str(&base64::engine::general_purpose::STANDARD.encode(v.as_bytes())),
                 Some(v) => out.push_str(v),
                 None => bail!("secret `{name}` is not supplied (pass --secret {name}=...)"),
             }
@@ -282,7 +288,35 @@ fn substitute_secrets(value: &str) -> Result<String> {
         }
         out.push_str(rest);
         Ok(out)
-    })
+    })?;
+    encode_spans(&substituted)
+}
+
+/// Opening and closing marks of a span the boundary base64-encodes after filling its secrets
+/// (2026-12-17: a JSON bundle holding a token, stored as Secret Manager `payload.data`). The marks
+/// are characters no JSON escaping touches, so they survive inside a JSON string.
+pub const B64_OPEN: &str = "\u{27e6}b64\u{27e7}";
+pub const B64_CLOSE: &str = "\u{27e6}/b64\u{27e7}";
+
+/// Replace every marked span by the base64 of its text. The span sits inside a JSON string, so
+/// its text is first read as that string's content (its quotes arrive escaped).
+fn encode_spans(value: &str) -> Result<String> {
+    if !value.contains(B64_OPEN) {
+        return Ok(value.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find(B64_OPEN) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + B64_OPEN.len()..];
+        let j = after.find(B64_CLOSE).ok_or_else(|| anyhow!("unterminated base64 span"))?;
+        let raw = &after[..j];
+        let text: String = serde_json::from_str(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_string());
+        out.push_str(&base64::engine::general_purpose::STANDARD.encode(text.as_bytes()));
+        rest = &after[j + B64_CLOSE.len()..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Reset the effect sandbox (empty grant, empty trace, live mode).
@@ -655,9 +689,6 @@ pub(crate) fn http_roundtrip_full(
     extra_headers: &[(String, String)],
     body: Option<&str>,
 ) -> Result<(i128, BTreeMap<String, String>, String)> {
-    use std::net::TcpStream;
-    use std::time::Duration;
-
     // Scheme: https:// goes over TLS (rustls + ring + Mozilla webpki roots); http:// is plaintext.
     let (tls, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (true, r, 443u16)
@@ -675,11 +706,8 @@ pub(crate) fn http_roundtrip_full(
         None => (authority, default_port),
     };
 
-    let tcp = TcpStream::connect((host, port)).map_err(|e| anyhow!("connect {host}:{port}: {e}"))?;
-    // 60 s: a control-plane call (Cloud Control listing a resource type) can legitimately take
-    // longer than a data-plane one — measured: 15 s cut a live provisioning step short.
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
+    // TLS settings first: a bad NL_CA_FILE is an operator error, not a network blip to retry.
+    let tls_config = if tls { Some(tls_client_config()?) } else { None };
     let payload = body.unwrap_or("");
     let mut extras = String::new();
     for (name, value) in extra_headers {
@@ -693,11 +721,27 @@ pub(crate) fn http_roundtrip_full(
         payload.len()
     );
 
-    let raw = if tls {
-        tls_roundtrip(host, tcp, req.as_bytes())?
-    } else {
-        plain_roundtrip(tcp, req.as_bytes())?
+    // Lookup, connect and TLS handshake send nothing, so a failure there is retried for every
+    // method (2026-12-17: one failed lookup stopped a provisioning run).
+    let conn = retry_pre_send(NETWORK_ATTEMPTS, network_sleep, note_network_retry, || open_connection(host, port, tls_config.as_ref()))?;
+    // From here the request may reach the server: a failure is returned as transient-after-send,
+    // and only the caller knows whether repeating it is safe.
+    let sent = |e: anyhow::Error| anyhow::Error::new(TransientNetwork { sent: true, message: format!("{host}: {e}") });
+    let raw = match conn {
+        Connection::Plain(mut tcp) => {
+            use std::io::Write;
+            tcp.write_all(req.as_bytes()).map_err(|e| sent(anyhow!("writing request: {e}")))?;
+            read_to_close(tcp).map_err(sent)?
+        }
+        Connection::Tls(mut stream) => {
+            use std::io::Write;
+            stream.write_all(req.as_bytes()).map_err(|e| sent(anyhow!("writing request: {e}")))?;
+            read_to_close(*stream).map_err(sent)?
+        }
     };
+    if raw.is_empty() {
+        return Err(sent(anyhow!("the connection closed with no response")));
+    }
     decode_http_response_parts(&raw)
 }
 
@@ -717,11 +761,6 @@ fn read_to_close<R: std::io::Read>(mut r: R) -> Result<Vec<u8>> {
     }
 }
 
-fn plain_roundtrip(mut stream: std::net::TcpStream, req: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Write;
-    stream.write_all(req).map_err(|e| anyhow!("writing request: {e}"))?;
-    read_to_close(stream)
-}
 
 /// The trust roots for a TLS effect: the public web PKI, plus — when `NL_CA_FILE` names a PEM file —
 /// every certificate in it. That is how an operator lets an effect reach a service behind a private
@@ -750,22 +789,128 @@ fn root_store_with(ca_file: Option<&str>) -> Result<rustls::RootCertStore> {
     Ok(roots)
 }
 
-fn tls_roundtrip(host: &str, tcp: std::net::TcpStream, req: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Write;
-    use std::sync::Arc;
+fn tls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>> {
     let roots = tls_root_store()?;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("tls config: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|e| anyhow!("invalid TLS server name {host}: {e}"))?;
-    let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| anyhow!("tls setup: {e}"))?;
+    Ok(std::sync::Arc::new(config))
+}
+
+/// An open connection, its TLS handshake (if any) already complete, nothing sent yet.
+enum Connection {
+    Plain(std::net::TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
+}
+
+/// Look up, connect (20 s per address) and, for TLS, finish the handshake. Sends no request.
+fn open_connection(host: &str, port: u16, tls: Option<&std::sync::Arc<rustls::ClientConfig>>) -> Result<Connection> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().map_err(|e| anyhow!("connect {host}:{port}: {e}"))?.collect();
+    let mut last = None;
+    let mut tcp = None;
+    for a in &addrs {
+        match TcpStream::connect_timeout(a, Duration::from_secs(20)) {
+            Ok(t) => {
+                tcp = Some(t);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| anyhow!("connect {host}:{port}: {}", last.map(|e| e.to_string()).unwrap_or_else(|| "no address".into())))?;
+    // 60 s: a control-plane call (Cloud Control listing a resource type) can legitimately take
+    // longer than a data-plane one — measured: 15 s cut a live provisioning step short.
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
+    let Some(config) = tls else { return Ok(Connection::Plain(tcp)) };
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| anyhow!("invalid TLS server name {host}: {e}"))?;
+    let conn = rustls::ClientConnection::new(config.clone(), server_name).map_err(|e| anyhow!("tls setup: {e}"))?;
     let mut stream = rustls::StreamOwned::new(conn, tcp);
-    stream.write_all(req).map_err(|e| anyhow!("writing request: {e}"))?;
-    read_to_close(stream)
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock).map_err(|e| anyhow!("tls handshake with {host}: {e}"))?;
+    }
+    Ok(Connection::Tls(Box::new(stream)))
+}
+
+/// A network failure that may pass if the call is repeated (2026-12-17). `sent`: the request may
+/// have reached the server. Failures before sending are retried by the transport itself; after
+/// sending, only the caller knows whether a repeat is safe.
+#[derive(Debug, Clone)]
+pub struct TransientNetwork {
+    pub sent: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for TransientNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransientNetwork {}
+
+/// The transient network failure behind an error, if it is one.
+pub fn transient_network(e: &anyhow::Error) -> Option<&TransientNetwork> {
+    e.chain().find_map(|c| c.downcast_ref::<TransientNetwork>())
+}
+
+/// Attempts for one call before a failure stands (the transport's, and the kitchen's per step).
+pub const NETWORK_ATTEMPTS: u32 = 5;
+
+/// The wait before retry `n` (1-based), in milliseconds: 1, 2, 4, 8 s… each plus up to half again
+/// at random, so parallel steps that failed together do not retry together.
+pub fn backoff_ms(n: u32) -> u64 {
+    use rand_core::RngCore;
+    let base = 1000u64 << n.saturating_sub(1).min(5);
+    base + rand_core::OsRng.next_u64() % (base / 2 + 1)
+}
+
+thread_local! {
+    static NETWORK_RETRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static NETWORK_SLEEP_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The transport's retries on this thread since the last take: one line each, for the run's log.
+pub fn take_network_retries() -> Vec<String> {
+    NETWORK_RETRIES.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+fn note_network_retry(line: String) {
+    NETWORK_RETRIES.with(|r| r.borrow_mut().push(line));
+}
+
+pub(crate) fn network_sleep(n: u32) {
+    if !NETWORK_SLEEP_OFF.with(|o| o.get()) {
+        std::thread::sleep(std::time::Duration::from_millis(backoff_ms(n)));
+    }
+}
+
+/// Tests: retry without waiting, on this thread.
+#[cfg(test)]
+pub(crate) fn network_sleep_off(off: bool) {
+    NETWORK_SLEEP_OFF.with(|o| o.set(off));
+}
+
+/// Run `attempt` until it succeeds or `attempts` are spent, sleeping between tries and noting
+/// each failure. Only for failures before anything was sent: the last one stands as
+/// transient-before-send.
+fn retry_pre_send<T>(attempts: u32, sleep: impl Fn(u32), note: impl Fn(String), mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut n = 1;
+    loop {
+        match attempt() {
+            Ok(v) => return Ok(v),
+            Err(e) if n < attempts => {
+                note(format!("attempt {n}/{attempts} failed before sending: {e}"));
+                sleep(n);
+                n += 1;
+            }
+            Err(e) => return Err(anyhow::Error::new(TransientNetwork { sent: false, message: format!("{e} (after {attempts} attempts)") })),
+        }
+    }
 }
 
 /// Split an HTTP/1.1 response into its status code and body, de-chunking a `Transfer-Encoding:
@@ -3014,6 +3159,56 @@ mod tests {
     }
 
     #[test]
+    fn pre_send_failures_are_retried_then_stand_as_transient_before_send() {
+        let tries = std::cell::Cell::new(0);
+        let notes = RefCell::new(Vec::new());
+        let ok = retry_pre_send(5, |_| {}, |l| notes.borrow_mut().push(l), || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 { Err(anyhow!("connect h:443: lookup failed")) } else { Ok(7) }
+        })
+        .unwrap();
+        assert_eq!((ok, tries.get(), notes.borrow().len()), (7, 3, 2));
+        let err = retry_pre_send(5, |_| {}, |_| {}, || -> Result<()> { Err(anyhow!("connect h:443: refused")) }).unwrap_err();
+        let t = transient_network(&err).expect("typed");
+        assert!(!t.sent && t.message.contains("after 5 attempts"), "{t}");
+    }
+
+    #[test]
+    fn a_refused_connection_is_retried_and_its_kind_survives_the_effect_boundary() {
+        // A port nothing listens on: every attempt is refused before anything is sent.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        network_sleep_off(true);
+        let _ = take_network_retries();
+        let body = json!({ "kind": "lambda", "params": [{ "name": "u" }],
+            "body": { "kind": "app", "fn": { "kind": "var", "name": "http" },
+                      "args": [{ "kind": "lit", "value": { "kind": "string", "value": "GET" } }, { "kind": "var", "name": "u" },
+                               { "kind": "lit", "value": { "kind": "map", "entries": [] } },
+                               { "kind": "lit", "value": { "kind": "string", "value": "" } }] } });
+        set_effect_grants(vec!["net.read@127.0.0.1".to_string()]);
+        let err = eval_body(&body, &[json!({ "kind": "string", "value": format!("http://127.0.0.1:{port}/x") })]).unwrap_err();
+        clear_effects();
+        network_sleep_off(false);
+        let t = transient_network(&err).unwrap_or_else(|| panic!("the kind is lost: {err:#}"));
+        assert!(!t.sent, "{t}");
+        assert_eq!(take_network_retries().len(), 4, "4 retries after the first attempt");
+    }
+
+    #[test]
+    fn a_connection_closed_with_no_response_is_transient_after_sending() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut conn, &mut buf);
+            // closes without answering
+        });
+        let err = http_roundtrip("POST", &format!("http://{addr}/x"), &[], Some("{}")).unwrap_err();
+        let t = transient_network(&err).expect("typed");
+        assert!(t.sent, "{t}");
+    }
+
+    #[test]
     fn http_full_builtin_surfaces_headers_and_replays() {
         let s = |v: &str| json!({ "kind": "string", "value": v });
         // \m u h b -> http_full m u h b
@@ -3084,6 +3279,11 @@ mod tests {
         super::set_effect_secrets(vec![("tok".to_string(), "s3cr3t".to_string())]);
         assert_eq!(super::substitute_secrets("Bearer {{secret:tok}}").unwrap(), "Bearer s3cr3t");
         assert_eq!(super::substitute_secrets("no placeholders").unwrap(), "no placeholders");
+        assert_eq!(super::substitute_secrets(r#"{"data":"{{secret:tok|base64}}"}"#).unwrap(), r#"{"data":"czNjcjN0"}"#, "base64 of the value");
+        // A marked span: its JSON-string text, secrets filled, base64-encoded as a whole.
+        let doc = serde_json::json!({ "data": format!("{}{{\"token\":\"{{{{secret:tok}}}}\"}}{}", super::B64_OPEN, super::B64_CLOSE) }).to_string();
+        let got: serde_json::Value = serde_json::from_str(&super::substitute_secrets(&doc).unwrap()).unwrap();
+        assert_eq!(got["data"], base64::engine::general_purpose::STANDARD.encode(r#"{"token":"s3cr3t"}"#));
         let missing = super::substitute_secrets("{{secret:absent}}").unwrap_err().to_string();
         assert!(missing.contains("absent"), "{missing}");
         clear_effects();

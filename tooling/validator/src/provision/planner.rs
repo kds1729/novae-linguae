@@ -34,10 +34,14 @@ pub struct PlanInput {
     /// Scrub: follow every delete (an `ensures (g, absent)`) with a wait until absent, and attach
     /// later `requires (g, absent)` to the wait — the observed fact, not the declared one.
     pub wait_absent: bool,
+    /// Provision (2026-12-16): follow every create no later step waits on with a final wait until
+    /// ready, so a run ends only when everything it made is usable (a class with no readiness
+    /// declaration gets none, and the report says so).
+    pub wait_ready_all: bool,
 }
 
 impl PlanInput {
-    pub fn from_json(v: &J, wait_absent: bool) -> Result<PlanInput> {
+    pub fn from_json(v: &J, wait_absent: bool, wait_ready_all: bool) -> Result<PlanInput> {
         let arr = |k: &str| v.get(k).and_then(|x| x.as_array()).cloned().unwrap_or_default();
         let steps = arr("steps");
         if steps.is_empty() {
@@ -54,7 +58,7 @@ impl PlanInput {
                 }
             })
             .collect::<Result<_>>()?;
-        Ok(PlanInput { steps, readiness: arr("readiness"), edges, wait_absent })
+        Ok(PlanInput { steps, readiness: arr("readiness"), edges, wait_absent, wait_ready_all })
     }
 }
 
@@ -146,24 +150,66 @@ fn readiness_for<'a>(decls: &'a [J], class: &str, serving: &str) -> Option<&'a J
         .or_else(|| decls.iter().filter(cls).find(|d| d.get("serving").is_none()))
 }
 
+/// A readiness declaration's probe arguments with `resource-key` parts filled from `g`'s key.
+pub(crate) fn key_args(args: &[J], g: &Ground) -> Result<Vec<J>> {
+    args.iter().map(|a| key_arg(a, &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): {e}", g.class, g.render()))).collect()
+}
+
+/// One readiness argument for a resource with key `key`: a `resource-key` is that key part; a
+/// `concat` holding key parts (2026-12-16: an operations-list filter naming the resource) is
+/// joined into one string; anything else is already ground.
+pub(crate) fn key_arg(a: &J, key: &[J]) -> Result<J> {
+    match a.get("kind").and_then(|k| k.as_str()) {
+        Some("resource-key") => {
+            let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            key.get(i).cloned().ok_or_else(|| anyhow!("reads key part {i}, but the key has {}", key.len()))
+        }
+        Some("concat") => {
+            let mut text = String::new();
+            for p in a.get("parts").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
+                let v = key_arg(&p, key)?;
+                match v.get("value") {
+                    Some(J::String(s)) => text.push_str(s),
+                    Some(x @ (J::Number(_) | J::Bool(_))) => text.push_str(&x.to_string()),
+                    _ => return Err(anyhow!("a concat part must be a scalar, got {v}")),
+                }
+            }
+            Ok(json!({ "kind": "string", "value": text }))
+        }
+        _ => Ok(a.clone()),
+    }
+}
+
+/// A declaration's settled read (2026-12-16), grounded for `g`: `{target, args, absent}`, if
+/// declared. The resource is ready only while `absent` is missing from this read's document
+/// (no operation still running against it).
+pub(crate) fn settled_for(decl: &J, g: &Ground) -> Result<Option<J>> {
+    let Some(s) = decl.get("settled") else { return Ok(None) };
+    let target = s.get("probe").or_else(|| s.get("target")).cloned().unwrap_or(J::Null);
+    let args = key_args(&s.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default(), g)?;
+    Ok(Some(json!({ "target": target, "args": args, "absent": s.get("absent").cloned().unwrap_or(J::Null) })))
+}
+
+/// A declaration's IAM membership test (2026-12-17), grounded for `g`: `{role, member}` as string
+/// values, if declared.
+pub(crate) fn member_of_for(decl: &J, g: &Ground) -> Result<Option<J>> {
+    let Some(m) = decl.get("member_of") else { return Ok(None) };
+    let part = |k: &str| key_arg(m.get(k).unwrap_or(&J::Null), &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): member_of: {e}", g.class, g.render()));
+    Ok(Some(json!({ "role": part("role")?, "member": part("member")? })))
+}
+
+/// A declaration's document read (2026-12-15), grounded for `g`: `{target, args}`, if declared.
+pub(crate) fn document_for(decl: &J, g: &Ground) -> Result<Option<J>> {
+    let Some(d) = decl.get("document") else { return Ok(None) };
+    let target = d.get("probe").or_else(|| d.get("target")).cloned().unwrap_or(J::Null);
+    let args = key_args(&d.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default(), g)?;
+    Ok(Some(json!({ "target": target, "args": args })))
+}
+
 /// Build a wait step for ground resource `g` from its class's readiness declaration.
 fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
     let probe = decl.get("probe").and_then(|p| p.as_str()).ok_or_else(|| anyhow!("readiness of `{}` has no probe", g.class))?;
-    let args = decl
-        .get("args")
-        .and_then(|a| a.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .map(|a| {
-            if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                g.key.get(i).cloned().ok_or_else(|| anyhow!("readiness of `{}` reads key part {i}, but {} has {}", g.class, g.render(), g.key.len()))
-            } else {
-                Ok(a.clone())
-            }
-        })
-        .collect::<Result<Vec<J>>>()?;
+    let args = key_args(&decl.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default(), g)?;
     let limit = decl.get("limit_seconds").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("readiness of `{}` has no limit_seconds", g.class))?;
     let interval = decl.get("interval_seconds").and_then(|v| v.as_i64()).unwrap_or(15);
     let mut w = json!({
@@ -171,8 +217,26 @@ fn wait_step(g: &Ground, until: &str, decl: &J, label: &str) -> Result<J> {
         "probe": { "target": probe, "args": args },
         "interval_seconds": interval, "limit_seconds": limit,
     });
-    if until == "ready" {
+    if let Some(m) = member_of_for(decl, g)? {
+        // An IAM binding: the membership test is both its readiness and its absence.
+        w["member_of"] = m;
+    } else if until == "ready" {
         w["ready_when"] = decl.get("ready_when").cloned().ok_or_else(|| anyhow!("readiness of `{}` has no ready_when", g.class))?;
+        if let Some(eq) = decl.pointer("/ready_when/equals") {
+            w["ready_when"]["equals"] = key_arg(eq, &g.key).map_err(|e| anyhow!("readiness of `{}` ({}): ready_when: {e}", g.class, g.render()))?;
+        }
+        if let Some(d) = document_for(decl, g)? {
+            w["document"] = d;
+        }
+        if let Some(s) = settled_for(decl, g)? {
+            w["settled"] = s;
+        }
+    }
+    if let Some(e) = decl.get("exists_when") {
+        w["exists_when"] = e.clone();
+    }
+    if let Some(a) = decl.get("absent_on") {
+        w["absent_on"] = a.clone();
     }
     Ok(w)
 }
@@ -302,6 +366,26 @@ pub fn plan(input: &PlanInput) -> Result<Planned> {
         }
     }
 
+    // Provision: a final wait until ready for every create nothing else waits on.
+    if input.wait_ready_all {
+        for (l, (_, ens)) in &contracts {
+            for (g, st) in ens {
+                if st != "exists" || ready_waits.iter().any(|(wg, _)| wg == g) || !ensurers(g, &|s| s == "ready", "").is_empty() {
+                    continue;
+                }
+                let Some(decl) = readiness_for(&input.readiness, &g.class, serving_of(l)) else {
+                    lines.push(format!("nowait {}  after {l} (no readiness declaration for class `{}`)", g.render(), g.class));
+                    continue;
+                };
+                let wl = format!("wait/{}/{}", g.class, render_key(g));
+                nodes.insert(wl.clone(), wait_step(g, "ready", decl, &wl)?);
+                edges.insert((l.clone(), wl.clone()));
+                lines.push(format!("wait   {wl}  after {l} (until ready, final)"));
+                ready_waits.push((g.clone(), wl));
+            }
+        }
+    }
+
     // Data edges from run-time arguments, then soft hints.
     for (l, s) in nodes.clone() {
         for dep in data_dependencies(&s) {
@@ -396,7 +480,7 @@ mod tests {
                 "ready_when": { "path": ["state"], "equals": s("RUNNABLE") }, "limit_seconds": 900 })
     }
     fn input(steps: Vec<J>, readiness: Vec<J>) -> PlanInput {
-        PlanInput { steps, readiness, edges: vec![], wait_absent: false }
+        PlanInput { steps, readiness, edges: vec![], wait_absent: false, wait_ready_all: false }
     }
     fn wave_labels(p: &Planned) -> Vec<Vec<String>> {
         let steps = p.plan["steps"].as_array().unwrap();
@@ -425,6 +509,60 @@ mod tests {
         assert_eq!(w["probe"]["args"][1], s("db"), "resource-key substituted");
         assert_eq!(w["limit_seconds"], 900);
         assert!(p.plan["assume"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_settled_read_with_the_key_inside_a_concat_grounds_per_resource() {
+        let key = json!({ "kind": "resource-key", "index": 0 });
+        let mut rd = readiness("net");
+        rd["settled"] = json!({ "probe": format!("fn_{}", "c".repeat(64)),
+            "args": [s("proj"), { "kind": "concat", "parts": [s("(targetLink = \"https://x/networks/"), key, s("\") AND (status != DONE)")] }],
+            "absent": ["items"] });
+        let steps = vec![
+            step("s1/net", vec![], vec![r("ensures", "net", "vpc", "exists")]),
+            step("s1/subnet", vec![], vec![r("requires", "net", "vpc", "ready")]),
+        ];
+        let p = plan(&input(steps, vec![rd])).unwrap();
+        let w = &p.plan["steps"][1];
+        assert_eq!(w["kind"], "wait");
+        assert_eq!(w["settled"]["args"][1], s("(targetLink = \"https://x/networks/vpc\") AND (status != DONE)"));
+        assert_eq!(w["settled"]["absent"], json!(["items"]));
+        // A key part beyond the resource's key is a named failure, not a guess.
+        let bad = json!({ "kind": "concat", "parts": [s("x/"), { "kind": "resource-key", "index": 3 }] });
+        assert!(key_arg(&bad, &[s("vpc")]).err().unwrap().to_string().contains("key part 3"));
+    }
+
+    #[test]
+    fn a_ready_when_naming_the_resource_grounds_per_resource() {
+        let mut rd = readiness("topic");
+        rd["ready_when"] = json!({ "path": ["name"], "equals": { "kind": "concat", "parts": [s("projects/p/topics/"), { "kind": "resource-key", "index": 0 }] } });
+        let steps = vec![
+            step("s1/t", vec![], vec![r("ensures", "topic", "events", "exists")]),
+            step("s1/sub", vec![], vec![r("requires", "topic", "events", "ready")]),
+        ];
+        let p = plan(&input(steps, vec![rd])).unwrap();
+        assert_eq!(p.plan["steps"][1]["ready_when"]["equals"], s("projects/p/topics/events"));
+    }
+
+    #[test]
+    fn final_waits_cover_every_create_nothing_else_waits_on() {
+        let steps = vec![
+            step("s1/net", vec![], vec![r("ensures", "net", "vpc", "exists")]),
+            step("s1/subnet", vec![], vec![r("requires", "net", "vpc", "ready"), r("ensures", "net", "sub", "exists")]),
+            step("s1/tag", vec![], vec![r("ensures", "tag", "t", "exists")]),
+        ];
+        // Off: only the required wait.
+        let p = plan(&input(steps.clone(), vec![readiness("net")])).unwrap();
+        assert_eq!(wave_labels(&p), vec![vec!["s1/net".to_string(), "s1/tag".into()], vec!["wait/net/vpc".into()], vec!["s1/subnet".into()]]);
+        // On: the subnet gets a final wait; the network keeps its one wait; `tag` has no declaration.
+        let mut i = input(steps, vec![readiness("net")]);
+        i.wait_ready_all = true;
+        let p = plan(&i).unwrap();
+        assert_eq!(
+            wave_labels(&p),
+            vec![vec!["s1/net".to_string(), "s1/tag".into()], vec!["wait/net/vpc".into()], vec!["s1/subnet".into()], vec!["wait/net/sub".into()]]
+        );
+        assert!(p.lines.iter().any(|l| l.starts_with("nowait") && l.contains("tag")), "{:?}", p.lines);
     }
 
     #[test]

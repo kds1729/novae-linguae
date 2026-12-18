@@ -241,10 +241,117 @@ impl Readiness {
     }
 }
 
+/// The resource document a probe answered with: the body of a `{status, body}` record, or the
+/// payload of a `Just` (the `Maybe Json` a commons `…getbody` record returns on a 200). `None`
+/// for an int status, a `None` variant, or a body that is not JSON.
+pub fn document_of(result: &J) -> Option<J> {
+    match result.get("kind").and_then(|k| k.as_str()) {
+        Some("record") => {
+            let fields = result.get("fields").and_then(|f| f.as_array())?;
+            let body = fields.iter().find(|f| f.get("name").and_then(|x| x.as_str()) == Some("body"))?.get("value")?;
+            serde_json::from_str(body.get("value")?.as_str()?).ok()
+        }
+        Some("variant") if result.get("tag").and_then(|t| t.as_str()) == Some("Just") => {
+            let p = result.get("payload")?;
+            match p.get("kind").and_then(|k| k.as_str()) {
+                // A JSON body as a string, or one field's value (a commons `get<field>` record's
+                // `Maybe string`): then that value is the document, read with an empty path.
+                Some("string") => {
+                    let t = p.get("value")?.as_str()?;
+                    Some(serde_json::from_str(t).unwrap_or_else(|_| J::String(t.to_string())))
+                }
+                Some("bool") | Some("int") | Some("nat") => p.get("value").cloned(),
+                _ => crate::interp::value_to_plain_json(p),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path` (object keys, or array indices as decimal segments) leads somewhere in `doc`.
+/// An IAM policy document holds `member` in `role` (2026-12-17): a binding with that role and no
+/// condition lists the member. A conditional binding does not count: it grants only sometimes.
+pub fn policy_holds(doc: &J, role: &str, member: &str) -> bool {
+    doc.get("bindings").and_then(|b| b.as_array()).is_some_and(|bs| {
+        bs.iter().any(|b| {
+            b.get("role").and_then(|r| r.as_str()) == Some(role)
+                && b.get("condition").is_none_or(|c| c.is_null())
+                && b.get("members").and_then(|m| m.as_array()).is_some_and(|ms| ms.iter().any(|m| m.as_str() == Some(member)))
+        })
+    })
+}
+
+/// A `member_of` declaration's role and member, once grounded (`{"role": <string value>, "member":
+/// <string value>}`).
+pub fn member_of(m: &J) -> Option<(String, String)> {
+    let text = |k: &str| m.get(k).and_then(|v| v.get("value").or(Some(v))).and_then(|v| v.as_str()).map(String::from);
+    Some((text("role")?, text("member")?))
+}
+
+/// Observe one IAM binding through its policy document: `ready` when the member holds the role,
+/// `absent` when the policy reads without it, no observation when the policy does not read.
+pub fn observe_member(result: &J, role: &str, member: &str) -> (i64, Option<&'static str>) {
+    match document_of(result) {
+        Some(doc) if policy_holds(&doc, role, member) => (200, Some("ready")),
+        Some(_) => (200, Some("absent")),
+        None => (0, None),
+    }
+}
+
+pub fn path_present(doc: &J, path: &[J]) -> bool {
+    let mut cur = doc;
+    for seg in path {
+        let next = match (cur, seg) {
+            (J::Object(m), J::String(k)) => m.get(k),
+            (J::Array(xs), J::Number(i)) => i.as_u64().and_then(|i| xs.get(i as usize)),
+            (J::Array(xs), J::String(k)) => k.parse::<usize>().ok().and_then(|i| xs.get(i)),
+            _ => None,
+        };
+        match next {
+            Some(n) => cur = n,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Decide what one probe call observed. A probe returns either an int status (the v0.1 form) or
 /// the `http` builtin's `{status, body}` record. 2xx = `exists` — or `ready` when the class
 /// declares readiness and the body shows it; 404 = `absent`; anything else is not a world
 /// observation (`None`). Returns the status too, for report lines.
+///
+/// A probe may also return a `Maybe Json` (2026-12-15: the shape of the commons `…getbody`
+/// records, which answer `Just` the document on a 200 and `None` otherwise). `Just` is a 200 with
+/// that document; `None` is no observation (it does not say why the read failed). With
+/// `exists_when` (a path), the resource is observed through a listing: it exists when the path is
+/// present in the document, and is absent when it is not.
+pub fn observe_with(result: &J, readiness: Option<&Readiness>, exists_when: Option<&[J]>) -> Result<(i64, Option<&'static str>)> {
+    if result.get("kind").and_then(|k| k.as_str()) == Some("variant") {
+        return Ok(match document_of(result) {
+            None => (0, None),
+            Some(doc) => {
+                if exists_when.is_some_and(|p| !path_present(&doc, p)) {
+                    (200, Some("absent"))
+                } else if readiness.is_some_and(|r| r.holds(&doc.to_string())) {
+                    (200, Some("ready"))
+                } else {
+                    (200, Some("exists"))
+                }
+            }
+        });
+    }
+    let (status, observed) = observe(result, readiness)?;
+    if let (Some(path), Some("exists" | "ready")) = (exists_when, observed) {
+        if let Some(doc) = document_of(result) {
+            if !path_present(&doc, path) {
+                return Ok((status, Some("absent")));
+            }
+        }
+    }
+    Ok((status, observed))
+}
+
+/// Decide what one probe call observed (see `observe_with`; this is the int / `{status, body}` form).
 pub fn observe(result: &J, readiness: Option<&Readiness>) -> Result<(i64, Option<&'static str>)> {
     let (status, body) = match result.get("kind").and_then(|k| k.as_str()) {
         Some("int") | Some("nat") => (result.get("value").and_then(|v| v.as_i64()), None),
@@ -392,8 +499,38 @@ fn step_contract(
         if let Some(a) = pargs.iter().find(|a| run_time_tag(a).is_some()) {
             return Err(anyhow!("wait step {n}: probe argument {a} is known only at run time — a wait's probe must be literal"));
         }
-        if until == "ready" && step.get("ready_when").is_none() {
-            return Err(anyhow!("wait step {n}: a wait until ready needs `ready_when` (which field means usable)"));
+        if until == "ready" && step.get("ready_when").is_none() && step.get("member_of").is_none() {
+            return Err(anyhow!("wait step {n}: a wait until ready needs `ready_when` (which field means usable) or `member_of` (an IAM binding)"));
+        }
+        // The resource's document, read for `ready_when` (2026-12-15), and the settled read
+        // (2026-12-16): each held to the probe's rules.
+        let read = |what: &str, d: &J| -> Result<J> {
+            let dt = d.get("target").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("wait step {n}: {what} has no target"))?;
+            let (dname, dparams, drec) = resolve(dt, &format!("{what} "))?;
+            let dargs = d.get("args").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+            if dparams.len() != dargs.len() {
+                return Err(anyhow!("wait step {n}: {what} {dname} takes {} argument(s), the step supplies {}", dparams.len(), dargs.len()));
+            }
+            if let Some(a) = dargs.iter().find(|a| run_time_tag(a).is_some()) {
+                return Err(anyhow!("wait step {n}: {what} argument {a} is known only at run time — a wait's {what} must be literal"));
+            }
+            Ok(drec)
+        };
+        if let Some(doc) = step.get("document") {
+            read("document", doc)?;
+        }
+        if let Some(s) = step.get("settled") {
+            if until != "ready" {
+                return Err(anyhow!("wait step {n}: a settled read belongs to a wait until ready"));
+            }
+            let srec = read("settled read", s)?;
+            let effects: Vec<&str> = srec.pointer("/signature/effects").and_then(|e| e.as_array()).map(|e| e.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            if effects.iter().any(|e| *e != "net.read") {
+                return Err(anyhow!("wait step {n}: a settled read must only read, its record declares effects {effects:?}"));
+            }
+            if s.get("absent").and_then(|a| a.as_array()).is_none_or(|a| a.is_empty()) {
+                return Err(anyhow!("wait step {n}: a settled read needs `absent` (the path present while work still runs)"));
+            }
         }
         let interval = positive_int(step, "interval_seconds", n)?;
         let limit = positive_int(step, "limit_seconds", n)?;

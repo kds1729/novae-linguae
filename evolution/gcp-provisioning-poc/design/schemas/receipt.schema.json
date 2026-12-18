@@ -25,7 +25,7 @@
           "id": { "$ref": "common.schema.json#/$defs/kebab_name" },
           "dish": { "$ref": "common.schema.json#/$defs/dish_address", "description": "Which dish actually stands there." },
           "recipe": { "$ref": "common.schema.json#/$defs/recipe_address" },
-          "status": { "enum": ["provisioned", "carried", "failed", "not-started", "scrubbed", "remaining"], "description": "Provisioning receipts: provisioned | carried | failed | not-started. Scrub receipts: scrubbed | remaining | carried (held elsewhere, left alone)." },
+          "status": { "enum": ["provisioned", "carried", "failed", "not-started", "scrubbed", "remaining", "kept"], "description": "Provisioning receipts: provisioned | carried | failed | not-started. Scrub receipts: scrubbed | remaining | carried (held elsewhere, left alone) | kept (left standing at the operator's request: `scrub --keep`)." },
           "carried_from": { "$ref": "common.schema.json#/$defs/serving_ref" },
           "outputs": { "type": "array", "items": { "type": "object", "required": ["port", "value"], "additionalProperties": false, "properties": { "port": { "$ref": "common.schema.json#/$defs/kebab_name" }, "value": { "$ref": "common.schema.json#/$defs/value_expression" } } }, "description": "The serving's output port values. A credential is a secret-reference record value." },
           "resources": {

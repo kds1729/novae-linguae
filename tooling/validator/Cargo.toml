@@ -1,6 +1,6 @@
 [package]
 name = "nl-validator"
-version = "0.1.38"
+version = "0.1.39"
 edition = "2021"
 description = "Reference validator, canonicalizer, and hasher for Novae Linguae artifacts"
 license = "Apache-2.0 OR MIT"
@@ -46,6 +46,8 @@ hkdf = "0.12"
 ml-kem = { version = "0.3.2", features = ["hazmat"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# nl-provision: signing a service account key's token assertion (RS256); already under rustls.
+ring = "0.17"
 webpki-roots = "0.26"
 sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
@@ -56,3 +58,7 @@ serde_jcs = "0.1"
 syn = { version = "2", features = ["full", "extra-traits", "visit"] }
 quote = "1"
 proc-macro2 = "1"
+
+# nl-provision: Ctrl-C stops a run cleanly and still writes its receipt.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

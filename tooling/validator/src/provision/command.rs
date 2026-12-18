@@ -11,11 +11,16 @@
 //! Nothing here chooses, searches or substitutes: a missing or mismatched record stops the run by
 //! name before any effect (principle 1). Prototype scope (phase 3): dishes without components,
 //! no carried servings, no policy layer beyond the caller's grants.
+//!
+//! A dry run (`Env::dry_run`) goes as far as the check and the observation of every assumption
+//! (reads only), lists the steps it would run, and stops: no effect, no receipt. `scrub` may
+//! leave named servings standing (`keep`); the check then refuses any delete that still depends
+//! on them, and the scrub receipt records them as `kept`.
 
 use super::kitchen::{self, RunReport, StepStatus};
 use super::planner;
 use crate::interp::{decode_value, eval_predicate_env, Val};
-use crate::plan::{ground, observe, Readiness};
+use crate::plan::{ground, observe_with, Readiness};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value as J};
 use std::collections::{BTreeMap, HashMap};
@@ -319,12 +324,24 @@ fn instance_check(servs: &[Serving]) -> Result<Vec<String>> {
 enum Source<'a> {
     Plan,
     Receipt(&'a BTreeMap<String, BTreeMap<String, J>>),
+    /// Scrub (2026-12-18): from the receipt where it records the output; otherwise a `Later` the
+    /// scrub fills by repeating the read that produces it (a run that stopped before that read).
+    Scrub(&'a BTreeMap<String, BTreeMap<String, J>>),
 }
 
 struct Expander<'a> {
     by_id: BTreeMap<String, &'a Serving>,
     wires: WireMap,
     source: Source<'a>,
+}
+
+/// A scalar value as text, for a `concat` part.
+fn scalar_string(v: &J) -> Result<String> {
+    Ok(match v.get("kind").and_then(|k| k.as_str()) {
+        Some("string") => st(v, "value"),
+        Some("int") | Some("nat") | Some("bool") => v["value"].to_string(),
+        _ => bail!("a concat part must be a scalar, got {:?}", v.get("kind")),
+    })
 }
 
 fn plain(v: &J) -> Result<J> {
@@ -386,6 +403,8 @@ impl<'a> Expander<'a> {
                 let (osid, fb) = self.wire_source(sid, &st(b, "name"), &st(b, "field"))?;
                 self.ground(&osid, &fb)?
             }
+            // The serving's generated secret is known only in the kitchen, and only there (2026-12-17).
+            Some("secret") => None,
             Some("operation-output") => match &self.source {
                 Source::Plan => None,
                 Source::Receipt(outs) => Some(
@@ -394,7 +413,20 @@ impl<'a> Expander<'a> {
                         .cloned()
                         .ok_or_else(|| anyhow!("binding-unresolved({sid}): the receipt records no {}.{}", st(b, "operation"), st(b, "output")))?,
                 ),
+                Source::Scrub(outs) => outs.get(&format!("{sid}/{}", st(b, "operation"))).and_then(|m| m.get(&st(b, "output"))).cloned(),
             },
+            // Text joined from parts (2026-12-15): references a cloud API wants as one string,
+            // `global/networks/<name>`, built from names and literals. Grounds when every part does.
+            Some("concat") => {
+                let mut text = String::new();
+                for part in arr(b, "parts") {
+                    match self.ground(sid, &part)? {
+                        Some(v) => text.push_str(&scalar_string(&v)?),
+                        None => return Ok(None),
+                    }
+                }
+                Some(sv(&text))
+            }
             Some("record") => {
                 let mut fields = Vec::new();
                 let m = b.get("fields").and_then(|f| f.as_object()).cloned().unwrap_or_default();
@@ -408,6 +440,24 @@ impl<'a> Expander<'a> {
             }
             other => bail!("binding kind {other:?} cannot ground here"),
         })
+    }
+
+    /// A `concat` with a kitchen-time part, as a template: grounded parts as text, the rest as
+    /// `{{<label>.<output>}}` placeholders the kitchen fills.
+    fn concat_template(&self, sid: &str, b: &J) -> Result<String> {
+        let mut text = String::new();
+        for part in arr(b, "parts") {
+            // A generated secret inside text (2026-12-17: a config file holding a password).
+            if part.get("kind").and_then(|k| k.as_str()) == Some("secret") {
+                text.push_str(if part.get("encoding").and_then(|e| e.as_str()) == Some("base64") { "{{secret|base64}}" } else { "{{secret}}" });
+                continue;
+            }
+            match self.ground(sid, &part)? {
+                Some(v) => text.push_str(&scalar_string(&v)?),
+                None => text.push_str(&format!("{{{{{}}}}}", self.later_ref(sid, &part)?)),
+            }
+        }
+        Ok(text)
     }
 
     /// `<label>.<output>` for a binding known only at kitchen time.
@@ -432,7 +482,30 @@ impl<'a> Expander<'a> {
                 J::Object(m)
             }
             Some("json-list") => J::Array(arr(b, "items").iter().map(|x| self.render_json(sid, x)).collect::<Result<_>>()?),
+            // The base64 of a value built at kitchen time (2026-12-17): its text between the boundary's
+            // marks. Known at plan time, it is encoded here.
+            Some("base64") => {
+                let inner = b.get("of").cloned().unwrap_or(J::Null);
+                let text = match inner.get("kind").and_then(|k| k.as_str()) {
+                    Some("json") | Some("json-list") => serde_json::to_string(&self.render_json(sid, &inner)?)?,
+                    _ => match self.render_json(sid, &inner)? {
+                        J::String(t) => t,
+                        other => other.to_string(),
+                    },
+                };
+                if text.contains("{{") {
+                    json!(format!("{}{text}{}", crate::interp::B64_OPEN, crate::interp::B64_CLOSE))
+                } else {
+                    use base64::Engine;
+                    json!(base64::engine::general_purpose::STANDARD.encode(text.as_bytes()))
+                }
+            }
+            Some("secret") if b.get("encoding").and_then(|e| e.as_str()) == Some("base64") => json!("{{secret|base64}}"),
             Some("secret") => json!("{{secret}}"),
+            Some("concat") => match self.ground(sid, b)? {
+                Some(v) => plain(&v)?,
+                None => json!(self.concat_template(sid, b)?),
+            },
             _ => match self.ground(sid, b)? {
                 Some(v) => plain(&v)?,
                 None => json!(format!("{{{{{}}}}}", self.later_ref(sid, b)?)),
@@ -451,6 +524,10 @@ impl<'a> Expander<'a> {
                 }
             }
             Some("secret") => json!({ "kind": "variant", "tag": "Secret" }),
+            Some("concat") => match self.ground(sid, b)? {
+                Some(v) => v,
+                None => json!({ "kind": "variant", "tag": "LaterJson", "payload": sv(&self.concat_template(sid, b)?) }),
+            },
             _ => match self.ground(sid, b)? {
                 Some(v) => v,
                 None => json!({ "kind": "variant", "tag": "Later", "payload": sv(&self.later_ref(sid, b)?) }),
@@ -483,7 +560,51 @@ impl<'a> Expander<'a> {
         if let Some(o) = s.get("outputs") {
             out["outputs"] = o.clone();
         }
+        if s.get("idempotent").and_then(|v| v.as_bool()) == Some(true) {
+            out["idempotent"] = J::Bool(true);
+        }
+        // One IAM binding added to or removed from a policy (2026-12-17): the kitchen reads the
+        // policy, changes that member only, and writes it back as the call's last argument.
+        if let Some(pe) = s.get("policy_edit") {
+            let read_args = arr(pe.get("read").unwrap_or(&J::Null), "args").iter().map(|b| self.arg(sid, b)).collect::<Result<Vec<_>>>()?;
+            let literal = |k: &str| -> Result<J> {
+                self.ground(sid, pe.get(k).unwrap_or(&J::Null))?.ok_or_else(|| anyhow!("policy-edit({sid}): `{k}` must be known at plan time"))
+            };
+            out["policy_edit"] = json!({
+                "read": { "target": pe.pointer("/read/target").cloned().unwrap_or(J::Null), "args": read_args },
+                "action": pe.get("action").cloned().unwrap_or(J::Null),
+                "role": literal("role")?, "member": literal("member")?,
+            });
+            if let Some(e) = pe.get("envelope") {
+                out["policy_edit"]["envelope"] = e.clone();
+            }
+            out["args"].as_array_mut().expect("args").push(json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("{{policy-edit}}") }));
+        }
         Ok(out)
+    }
+
+    /// A readiness argument: a `resource-key` stays for the planner to fill per resource, and so
+    /// does a `concat` holding one (2026-12-16), with its other parts grounded now; anything else
+    /// is an ordinary argument.
+    fn readiness_arg(&self, sid: &str, b: &J) -> Result<J> {
+        let is_key = |p: &J| p.get("kind").and_then(|k| k.as_str()) == Some("resource-key");
+        match b.get("kind").and_then(|k| k.as_str()) {
+            Some("resource-key") => Ok(b.clone()),
+            Some("concat") if arr(b, "parts").iter().any(is_key) => {
+                let parts = arr(b, "parts")
+                    .iter()
+                    .map(|p| {
+                        if is_key(p) {
+                            Ok(p.clone())
+                        } else {
+                            self.ground(sid, p)?.ok_or_else(|| anyhow!("readiness-concat({sid}): a part beside the resource key is known only at kitchen time"))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({ "kind": "concat", "parts": parts }))
+            }
+            _ => self.arg(sid, b),
+        }
     }
 
     fn readiness(&self, sid: &str) -> Result<Vec<J>> {
@@ -491,13 +612,40 @@ impl<'a> Expander<'a> {
         arr(&s.recipe, "readiness")
             .iter()
             .map(|r| {
-                let args = arr(r, "args")
-                    .iter()
-                    .map(|b| if b.get("kind").and_then(|k| k.as_str()) == Some("resource-key") { Ok(b.clone()) } else { self.arg(sid, b) })
-                    .collect::<Result<Vec<_>>>()?;
+                let args = arr(r, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
                 let mut d = json!({ "class": r["class"], "serving": sid, "probe": r["probe"], "args": args, "ready_when": r["ready_when"], "limit_seconds": r["limit_seconds"] });
+                // A `ready_when` naming the resource (2026-12-16): its `equals` is a binding,
+                // grounded like the probe's args (key parts stay for the planner). Any binding, not
+                // only a concat (2026-12-17): a whole-value input, e.g. a secret's resource name.
+                if let Some(eq) = r
+                    .pointer("/ready_when/equals")
+                    .filter(|e| matches!(e.get("kind").and_then(|k| k.as_str()), Some("concat" | "input" | "derive" | "lit")))
+                {
+                    d["ready_when"]["equals"] = self.readiness_arg(sid, eq)?;
+                }
                 if let Some(i) = r.get("interval_seconds") {
                     d["interval_seconds"] = i.clone();
+                }
+                // The resource's document read and the listing path (2026-12-15), grounded like the probe.
+                if let Some(doc) = r.get("document") {
+                    let dargs = arr(doc, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
+                    d["document"] = json!({ "probe": doc["probe"], "args": dargs });
+                }
+                // The settled read (2026-12-16): no work still running against the resource.
+                if let Some(s) = r.get("settled") {
+                    let sargs = arr(s, "args").iter().map(|b| self.readiness_arg(sid, b)).collect::<Result<Vec<_>>>()?;
+                    d["settled"] = json!({ "probe": s["probe"], "args": sargs, "absent": s["absent"] });
+                }
+                if let Some(e) = r.get("exists_when") {
+                    d["exists_when"] = e.clone();
+                }
+                if let Some(a) = r.get("absent_on") {
+                    d["absent_on"] = a.clone();
+                }
+                // An IAM binding's readiness (2026-12-17): the member holds the role in the policy
+                // the probe reads. Role and member are usually the resource's key parts.
+                if let Some(m) = r.get("member_of") {
+                    d["member_of"] = json!({ "role": self.readiness_arg(sid, &m["role"])?, "member": self.readiness_arg(sid, &m["member"])? });
                 }
                 // The settings an existing resource must have to count as this dish's (decided
                 // 2026-12-03): each `equals` grounds to a literal at plan time.
@@ -529,22 +677,25 @@ fn prechecks(step: &J, decls: &[J], sid: &str) -> Result<Vec<J>> {
     for r in arr(step, "refinements").iter().filter(|r| st(r, "kind") == "ensures" && st(r, "state") == "exists") {
         let g = ground(r.get("resource").unwrap_or(&J::Null), &[], &args)?;
         let Some(decl) = decl_for(decls, &g.class, Some(sid)) else { continue };
-        let probe_args = arr(decl, "args")
-            .iter()
-            .map(|a| {
-                if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                    let i = a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                    g.key.get(i).cloned().ok_or_else(|| anyhow!("readiness of `{}` reads key part {i}, but {} has {}", g.class, g.render(), g.key.len()))
-                } else {
-                    Ok(a.clone())
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        out.push(json!({
+        let probe_args = planner::key_args(&arr(decl, "args"), &g)?;
+        let mut pc = json!({
             "resource": { "class": g.class, "key": g.key.iter().map(|v| json!({ "kind": "lit", "value": v })).collect::<Vec<_>>() },
             "probe": { "target": decl["probe"], "args": probe_args },
             "match": decl.get("match").cloned().unwrap_or(json!([])),
-        }));
+        });
+        if let Some(d) = planner::document_for(decl, &g)? {
+            pc["document"] = d;
+        }
+        if let Some(e) = decl.get("exists_when") {
+            pc["exists_when"] = e.clone();
+        }
+        if let Some(m) = planner::member_of_for(decl, &g)? {
+            pc["member_of"] = m;
+        }
+        if let Some(a) = decl.get("absent_on") {
+            pc["absent_on"] = a.clone();
+        }
+        out.push(pc);
     }
     Ok(out)
 }
@@ -560,30 +711,75 @@ fn expander<'a>(servs: &'a [Serving], plate: &J, source: Source<'a>) -> Result<E
 pub struct Env<'a> {
     pub world: kitchen::World<'a>,
     pub now: &'a mut dyn FnMut() -> String,
+    /// Plan, check and observe, list what would run, and stop before any effect.
+    pub dry_run: bool,
 }
+
+/// The world's call, as observations use it.
+type Call<'a> = dyn Fn(&J, &[J], &[(String, String)]) -> Result<J> + Sync + 'a;
 
 /// Observe one resource through its class's readiness declaration (a probe with the resource's
 /// key substituted). Returns the observed state, or `None` when the answer is not a world fact.
-fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &mut dyn FnMut(&J, &[J], &[(String, String)]) -> Result<J>) -> Result<(i64, Option<&'static str>)> {
+/// With a settled read (2026-12-16), a resource that reads ready while work still runs against it
+/// is observed `exists`.
+fn observe_resource(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(i64, Option<&'static str>)> {
+    let (status, seen) = observe_unsettled(lib, decl, key, call)?;
+    if let (Some("ready"), Some(s)) = (seen, decl.get("settled")) {
+        let (_, sbody) = lib_body(lib, &st(s, "probe"), "settled read")?;
+        let sargs = arr(s, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
+        let absent = arr(s, "absent");
+        let settled = crate::plan::document_of(&call(sbody, &sargs, &[])?).is_some_and(|d| !crate::plan::path_present(&d, &absent));
+        if !settled {
+            return Ok((status, Some("exists")));
+        }
+    }
+    Ok((status, seen))
+}
+
+/// A record and its body from the run's records directory.
+fn lib_body<'a>(lib: &'a Library, name: &str, what: &str) -> Result<(&'a J, &'a J)> {
+    let rec = lib.fns.get(name).ok_or_else(|| anyhow!("{what} {name} not in the records directory"))?;
+    let body = rec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("{what} {name}: body missing"))?;
+    Ok((rec, body))
+}
+
+fn observe_unsettled(lib: &Library, decl: &J, key: &[J], call: &Call) -> Result<(i64, Option<&'static str>)> {
     let probe = st(decl, "probe");
-    let rec = lib.fns.get(&probe).ok_or_else(|| anyhow!("probe {probe} not in the records directory"))?;
-    let body = rec.pointer("/body_hash").and_then(|b| b.as_str()).and_then(|b| lib.bodies.get(b)).ok_or_else(|| anyhow!("probe {probe}: body missing"))?;
-    let args = arr(decl, "args")
-        .iter()
-        .map(|a| {
-            if a.get("kind").and_then(|k| k.as_str()) == Some("resource-key") {
-                key.get(a.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize).cloned().ok_or_else(|| anyhow!("probe key part out of range"))
-            } else {
-                Ok(a.clone())
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (rec, body) = lib_body(lib, &probe, "probe")?;
+    let args = arr(decl, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
+    let equals = decl.pointer("/ready_when/equals").map(|e| planner::key_arg(e, key)).transpose()?;
     let readiness = decl.get("ready_when").map(|rw| Readiness {
         path: arr(rw, "path").iter().map(|p| p.as_str().map(String::from).unwrap_or_else(|| p.to_string())).collect(),
-        equals: rw.get("equals").and_then(|e| e.get("value")).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+        equals: equals
+            .as_ref()
+            .and_then(|e| e.get("value"))
+            .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+            .unwrap_or_default(),
     });
     let r = call(body, &args, &[])?;
-    observe(&r, readiness.as_ref())
+    if let Some(s) = kitchen::absent_status(decl, &r) {
+        return Ok((s, Some("absent")));
+    }
+    if let Some(s) = kitchen::auth_rejected(&r) {
+        let name = rec.pointer("/name_hints/0").and_then(|n| n.as_str()).unwrap_or(&probe);
+        bail!("credentials-rejected: observing with {name} answered {s}; no observation expects it (check the run's credentials and permissions)");
+    }
+    if let Some((role, member)) = planner::member_of_for(decl, &crate::plan::Ground { class: st(decl, "class"), key: key.to_vec() })?.as_ref().and_then(crate::plan::member_of) {
+        return Ok(crate::plan::observe_member(&r, &role, &member));
+    }
+    let exists_when = decl.get("exists_when").and_then(|e| e.get("path")).and_then(|p| p.as_array()).cloned();
+    let (status, seen) = observe_with(&r, readiness.as_ref(), exists_when.as_deref())?;
+    // Readiness read from the resource's document, when the class declares one (2026-12-15).
+    if let (Some("exists"), Some(doc), Some(rd)) = (seen, decl.get("document"), readiness.as_ref()) {
+        let (_, dbody) = lib_body(lib, &st(doc, "probe"), "document probe")?;
+        let dargs = arr(doc, "args").iter().map(|a| planner::key_arg(a, key)).collect::<Result<Vec<_>>>()?;
+        if let Some(d) = crate::plan::document_of(&call(dbody, &dargs, &[])?) {
+            if rd.holds(&d.to_string()) {
+                return Ok((status, Some("ready")));
+            }
+        }
+    }
+    Ok((status, seen))
 }
 
 fn decl_for<'a>(decls: &'a [J], class: &str, sid: Option<&str>) -> Option<&'a J> {
@@ -658,7 +854,9 @@ pub struct Outcome {
     pub ok: bool,
 }
 
-fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>, decls: &[J]) -> Result<(J, RunReport)> {
+/// Check the plan, observe its assumptions, and run it — or, in a dry run, list what would run
+/// and return no report.
+fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>, decls: &[J]) -> Result<(J, Option<RunReport>)> {
     let plan = planner::with_hash(planned)?;
     let rep = crate::check_plan(&plan, &lib.fns, &lib.bodies)?;
     match &rep.outcome {
@@ -672,18 +870,35 @@ fn run_checked(lib: &Library, planned: J, env: &mut Env, lines: &mut Vec<String>
         let g = ground(a.get("resource").unwrap_or(&J::Null), &[], &[])?;
         let want = st(a, "state");
         let decl = decl_for(decls, &g.class, None).ok_or_else(|| anyhow!("assumption-unobservable: {} = {want} (no probe declared for `{}`)", g.render(), g.class))?;
-        let (status, seen) = observe_resource(lib, decl, &g.key, env.world.call)?;
+        let (status, seen) = observe_resource(lib, decl, &g.key, &|b: &J, a: &[J], _: &[(String, String)]| kitchen::read_retrying(&env.world, 0, &g.render(), b, a))?;
         match seen {
             Some(o) if crate::plan::satisfies(o, &want) => lines.push(format!("observed  {} = {want} ({status})", g.render())),
             Some(o) => bail!("PROBE-REFUTED: {} was assumed {want} but is {o} — nothing ran", g.render()),
             None => bail!("assumption-unobservable: {} = {want} (the probe answered {status}) — nothing ran", g.render()),
         }
     }
-    let run = kitchen::run_plan(&plan, &lib.fns, &lib.bodies, true, &mut env.world)?;
+    if env.dry_run {
+        for s in arr(&plan, "steps").iter() {
+            let what = if s.get("kind").and_then(|k| k.as_str()) == Some("wait") {
+                format!("wait until {}", st(s, "until"))
+            } else {
+                lib.fns.get(&st(s, "target")).and_then(|r| r.pointer("/name_hints/0")).and_then(|n| n.as_str()).unwrap_or("").to_string()
+            };
+            lines.push(format!("{:<12}{:<52}{}", "would-run", st(s, "label"), what));
+        }
+        return Ok((plan, None));
+    }
+    let run = kitchen::run_plan(&plan, &lib.fns, &lib.bodies, true, &env.world)?;
     for s in &run.steps {
         lines.push(format!("{:<12}{:<52}{}", report_status(&s.status), s.label, s.detail));
     }
-    Ok((plan, run))
+    Ok((plan, Some(run)))
+}
+
+/// What a dry run hands back: the checked plan and the report lines, no receipt.
+fn dry_outcome(mut lines: Vec<String>, plan: J) -> Outcome {
+    lines.push("DRY-RUN      nothing ran; no receipt".into());
+    Outcome { lines, plan, receipt: J::Null, ok: true }
 }
 
 // ---------------------------------------------------------------------------- provision (section 5)
@@ -721,11 +936,12 @@ pub fn provision(lib: &Library, needs_addr: &str, plate_addr: &str, inst_addr: &
             steps.push(step);
         }
     }
-    let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges: vec![], wait_absent: false })?;
+    let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges: vec![], wait_absent: false, wait_ready_all: true })?;
     for l in planned.lines.iter().filter(|l| l.starts_with("wave") || l.starts_with("wait") || l.starts_with("assume")) {
         lines.push(format!("plan      {l}"));
     }
     let (plan, run) = run_checked(lib, planned.plan, env, &mut lines, &decls)?;
+    let Some(run) = run else { return Ok(dry_outcome(lines, plan)) };
 
     let mut rs = Vec::new();
     for s in &servs {
@@ -794,7 +1010,41 @@ fn receipt_step_outputs(receipt: &J, servs: &[Serving]) -> BTreeMap<String, BTre
     m
 }
 
-pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome> {
+/// A retire step that reads an output the receipt does not record (2026-12-18: a run stopped after
+/// creating a Grafana policy, before reading its id back): the scrub repeats the read that produces
+/// it. Only a read: an operation whose record declares no effect but `net.read` (a create would make what the
+/// scrub is deleting; any other write would be repeated).
+fn repeat_reads(ex: &Expander, fns: &HashMap<String, J>, steps: &mut Vec<J>, lines: &mut Vec<String>) -> Result<()> {
+    let mut i = 0;
+    while i < steps.len() {
+        for dep in planner::data_dependencies(&steps[i]) {
+            if steps.iter().any(|s| st(s, "label") == dep) {
+                continue;
+            }
+            let (dsid, op) = dep.split_once('/').ok_or_else(|| anyhow!("binding-unresolved: `{dep}` names no step"))?;
+            let s = ex.serving(dsid)?;
+            let o = arr(&s.recipe, "operations")
+                .into_iter()
+                .find(|o| st(o, "id") == op)
+                .ok_or_else(|| anyhow!("binding-unresolved({dsid}): the receipt records no output of {op}, and the recipe has no operation {op}"))?;
+            let effects: Vec<String> = fns
+                .get(&st(&o, "target"))
+                .and_then(|r| r.pointer("/signature/effects"))
+                .and_then(|e| e.as_array())
+                .map(|e| e.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_else(|| vec!["unknown".into()]);
+            if arr(&o, "refinements").iter().any(|r| st(r, "kind") == "ensures") || effects.iter().any(|e| e != "net.read") {
+                bail!("binding-unresolved({dsid}): the receipt records no output of {op}, and {op} is not a read the scrub can repeat");
+            }
+            lines.push(format!("read      {dep} — repeated: the receipt records none of its outputs"));
+            steps.push(ex.step(dsid, &o)?);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn scrub(lib: &Library, receipt_addr: &str, keep: &[String], env: &mut Env) -> Result<Outcome> {
     let k = lib.get(receipt_addr, "rcpt")?;
     if st(k, "receipt_kind") != "provisioning" {
         bail!("not-a-provisioning-receipt: {receipt_addr} is a {} receipt", st(k, "receipt_kind"));
@@ -810,9 +1060,20 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
             bail!("receipt-mismatch: serving {} stood as {}, the plate pins {}", s.id, st(&rs, "dish"), s.dish_addr);
         }
     }
-    let todo: Vec<String> = arr(k, "servings").iter().filter(|s| matches!(st(s, "status").as_str(), "provisioned" | "failed")).map(|s| st(s, "id")).collect();
+    for sid in keep {
+        if !arr(k, "servings").iter().any(|s| st(s, "id") == *sid) {
+            bail!("keep-unknown: {sid} is not a serving of {receipt_addr}");
+        }
+        lines.push(format!("keep      {sid} — left standing"));
+    }
+    let todo: Vec<String> = arr(k, "servings")
+        .iter()
+        .filter(|s| matches!(st(s, "status").as_str(), "provisioned" | "failed"))
+        .map(|s| st(s, "id"))
+        .filter(|sid| !keep.contains(sid))
+        .collect();
     let outs = receipt_step_outputs(k, &servs);
-    let ex = expander(&servs, plate, Source::Receipt(&outs))?;
+    let ex = expander(&servs, plate, Source::Scrub(&outs))?;
     let mut decls = Vec::new();
     for s in &servs {
         decls.extend(ex.readiness(&s.id)?);
@@ -844,7 +1105,7 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
                 any = true;
                 let g = ground(e.get("resource").unwrap_or(&J::Null), &[], &args)?;
                 let decl = decl_for(&decls, &g.class, Some(sid)).ok_or_else(|| anyhow!("no-readiness-declaration: class `{}`", g.class))?;
-                if observe_resource(lib, decl, &g.key, env.world.call)?.1 != Some("absent") {
+                if observe_resource(lib, decl, &g.key, &|b: &J, a: &[J], _: &[(String, String)]| kitchen::read_retrying(&env.world, 0, &g.render(), b, a))?.1 != Some("absent") {
                     if !recorded.iter().any(|(rs, rg)| rs == sid && *rg == g) {
                         foreign.push(g.render());
                     }
@@ -863,6 +1124,8 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
             }
         }
     }
+
+    repeat_reads(&ex, &lib.fns, &mut steps, &mut lines)?;
 
     // Cross-serving order, reversed: a serving that required another's resource retires first.
     // Only the create steps' resource keys matter here, and those ground from names, never from
@@ -899,15 +1162,20 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
     }
 
     let mut scrubbed_all = true;
+    if steps.is_empty() && env.dry_run {
+        lines.push("plan      nothing left to delete".into());
+        return Ok(dry_outcome(lines, J::Null));
+    }
     let (scrub_plan, statuses): (J, BTreeMap<String, bool>) = if steps.is_empty() {
         lines.push("plan      nothing left to delete".into());
         (J::Null, todo.iter().map(|s| (s.clone(), true)).collect())
     } else {
-        let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges, wait_absent: true })?;
+        let planned = planner::plan(&planner::PlanInput { steps, readiness: decls.clone(), edges, wait_absent: true, wait_ready_all: false })?;
         for l in planned.lines.iter().filter(|l| l.starts_with("wave")) {
             lines.push(format!("plan      {l}"));
         }
         let (plan, run) = run_checked(lib, planned.plan, env, &mut lines, &decls)?;
+        let Some(run) = run else { return Ok(dry_outcome(lines, plan)) };
         let steps = arr(&plan, "steps");
         let mut ok: BTreeMap<String, bool> = todo.iter().map(|s| (s.clone(), true)).collect();
         for (i, s) in steps.iter().enumerate() {
@@ -934,6 +1202,9 @@ pub fn scrub(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<Outcome
         .iter()
         .map(|s| {
             let sid = st(s, "id");
+            if keep.contains(&sid) {
+                return json!({ "id": sid, "dish": s["dish"], "recipe": s["recipe"], "status": "kept", "resources": s.get("resources").cloned().unwrap_or(json!([])) });
+            }
             let done = statuses.get(&sid).copied();
             let status = match done {
                 Some(true) => "scrubbed",
@@ -973,14 +1244,32 @@ pub fn audit(lib: &Library, receipt_addr: &str, env: &mut Env) -> Result<(Vec<St
     for rs in arr(k, "servings") {
         let sid = st(&rs, "id");
         let decls = ex.readiness(&sid)?;
+        // Classes the recipe retires. A resource it never retires (an enabled service API, which
+        // scrub deliberately leaves on) is kept by design, not a leftover (2026-12-15).
+        let retired: Vec<String> = servs
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| {
+                arr(&s.recipe, "retire")
+                    .iter()
+                    .flat_map(|r| arr(r, "refinements"))
+                    .filter(|r| st(r, "kind") == "ensures" && st(r, "state") == "absent")
+                    .map(|r| r.pointer("/resource/class").and_then(|c| c.as_str()).unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         for r in arr(&rs, "resources") {
             let g = ground(&json!({ "class": r["class"], "key": arr(&r, "key").iter().map(|v| json!({ "kind": "lit", "value": v })).collect::<Vec<_>>() }), &[], &[])?;
+            if !retired.contains(&g.class) {
+                lines.push(format!("audit     {}  kept by design (its recipe never retires a `{}`)", g.render(), g.class));
+                continue;
+            }
             let Some(decl) = decl_for(&decls, &g.class, Some(&sid)) else {
                 lines.push(format!("audit     {}  ? no probe declared — not observable", g.render()));
                 leftovers.push(format!("{} (unobservable)", g.render()));
                 continue;
             };
-            let (status, seen) = observe_resource(lib, decl, &g.key, env.world.call)?;
+            let (status, seen) = observe_resource(lib, decl, &g.key, &|b: &J, a: &[J], _: &[(String, String)]| kitchen::read_retrying(&env.world, 0, &g.render(), b, a))?;
             if seen == Some("absent") {
                 lines.push(format!("audit     {}  absent ({status})", g.render()));
             } else {
@@ -1031,6 +1320,107 @@ mod tests {
         c["signature"] = json!("sig");
         assert_eq!(address_of("patt", &a).unwrap(), address_of("patt", &c).unwrap());
         assert_ne!(address_of("dish", &a).unwrap(), address_of("dish", &c).unwrap(), "unsigned kinds hash their signature field");
+    }
+
+    /// One serving `s1` with name `network` = `vpc` and placement `project` = `p1`.
+    fn one_serving() -> Serving {
+        Serving {
+            id: "s1".into(), dish_addr: String::new(), recipe_addr: String::new(), dish: J::Null, recipe: J::Null,
+            names: BTreeMap::from([("network".to_string(), "vpc".to_string())]), derived: BTreeMap::new(),
+            placement: json!({ "project": "p1" }),
+        }
+    }
+    fn lit(v: &str) -> J {
+        json!({ "kind": "lit", "value": sv(v) })
+    }
+    fn input(n: &str) -> J {
+        json!({ "kind": "input", "name": n })
+    }
+
+    #[test]
+    fn a_concat_grounds_from_its_parts_and_waits_for_a_kitchen_time_one() {
+        let s = one_serving();
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Plan };
+        let c = json!({ "kind": "concat", "parts": [lit("projects/"), input("project"), lit("/global/networks/"), input("network")] });
+        assert_eq!(x.ground("s1", &c).unwrap(), Some(sv("projects/p1/global/networks/vpc")));
+        assert_eq!(x.arg("s1", &c).unwrap(), sv("projects/p1/global/networks/vpc"));
+        // A part known only at kitchen time: no ground value, and the argument is a template.
+        let later = json!({ "kind": "concat", "parts": [lit("x/"), { "kind": "operation-output", "operation": "net-insert", "output": "link" }] });
+        assert_eq!(x.ground("s1", &later).unwrap(), None);
+        assert_eq!(x.arg("s1", &later).unwrap(), json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("x/{{s1/net-insert.link}}") }));
+        // A generated secret inside text (a config file's password): a placeholder the kitchen fills.
+        let pw = json!({ "kind": "concat", "parts": [lit("requirepass "), { "kind": "secret", "generate": { "length": 32 } }, lit("\n")] });
+        assert_eq!(x.ground("s1", &pw).unwrap(), None);
+        assert_eq!(x.arg("s1", &pw).unwrap(), json!({ "kind": "variant", "tag": "LaterJson", "payload": sv("requirepass {{secret}}\n") }));
+    }
+
+    #[test]
+    fn a_readiness_concat_keeps_its_resource_key_and_grounds_the_rest() {
+        let s = one_serving();
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Plan };
+        let key = json!({ "kind": "resource-key", "index": 0 });
+        let c = json!({ "kind": "concat", "parts": [lit("projects/"), input("project"), lit("/global/networks/"), key] });
+        assert_eq!(
+            x.readiness_arg("s1", &c).unwrap(),
+            json!({ "kind": "concat", "parts": [sv("projects/"), sv("p1"), sv("/global/networks/"), key] })
+        );
+        // Then grounded per resource.
+        assert_eq!(planner::key_arg(&x.readiness_arg("s1", &c).unwrap(), &[sv("vpc")]).unwrap(), sv("projects/p1/global/networks/vpc"));
+        // Beside the key, a kitchen-time part cannot be waited on.
+        let later = json!({ "kind": "concat", "parts": [key, { "kind": "operation-output", "operation": "o", "output": "x" }] });
+        assert!(x.readiness_arg("s1", &later).err().unwrap().to_string().starts_with("readiness-concat"));
+    }
+
+    #[test]
+    fn a_readiness_equals_that_is_a_whole_input_is_grounded() {
+        // A run, 2026-12-17: a bare input reached the kitchen unground and stopped the run.
+        let mut s = one_serving();
+        s.recipe = json!({ "readiness": [
+            { "class": "network", "probe": "fn_get", "args": [input("project")], "limit_seconds": 60,
+              "ready_when": { "path": ["name"], "equals": input("network") } },
+            { "class": "subnet", "probe": "fn_get", "args": [], "limit_seconds": 60,
+              "ready_when": { "path": ["state"], "equals": sv("READY") } } ] });
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Plan };
+        let decls = x.readiness("s1").unwrap();
+        assert_eq!(decls[0]["ready_when"]["equals"], sv("vpc"));
+        assert_eq!(decls[1]["ready_when"]["equals"], sv("READY"), "a scalar stays as written");
+    }
+
+    #[test]
+    fn a_scrub_repeats_the_read_whose_output_the_receipt_lacks() {
+        // A run, 2026-12-17: it stopped after creating a Grafana policy, before reading its id.
+        let out = |op: &str| json!({ "kind": "operation-output", "operation": op, "output": "id" });
+        let mut s = one_serving();
+        s.recipe = json!({ "operations": [
+            { "id": "policy-create", "target": "create", "args": [input("network")],
+              "refinements": [{ "kind": "ensures", "resource": { "class": "policy", "key": [input("network")] }, "state": "exists" }] },
+            { "id": "policy-read", "target": "list", "args": [input("network")], "outputs": [{ "name": "id", "path": ["id"] }],
+              "refinements": [{ "kind": "requires", "resource": { "class": "policy", "key": [input("network")] }, "state": "ready" }] },
+            { "id": "token-create", "target": "mint", "args": [out("policy-read")], "outputs": [{ "name": "id", "path": ["id"] }],
+              "refinements": [{ "kind": "ensures", "resource": { "class": "token", "key": [input("network")] }, "state": "exists" }] },
+            { "id": "action", "target": "post", "args": [], "outputs": [{ "name": "id", "path": ["id"] }], "refinements": [] } ] });
+        let outs = BTreeMap::new();
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Scrub(&outs) };
+        let delete = |op: &str| json!({ "id": format!("{op}-delete"), "target": "delete", "args": [out(op)], "refinements": [] });
+        let effects = |e: &[&str]| json!({ "signature": { "effects": e } });
+        let fns = HashMap::from([("list".to_string(), effects(&["net.read"])), ("mint".to_string(), effects(&["net.write"])),
+                                 ("post".to_string(), effects(&["net.read", "net.write"]))]);
+        // An output the receipt lacks is a run-time argument, and the read that produces it joins the plan.
+        let mut steps = vec![x.step("s1", &delete("policy-read")).unwrap()];
+        assert_eq!(steps[0]["args"][0], json!({ "kind": "variant", "tag": "Later", "payload": sv("s1/policy-read.id") }));
+        let mut lines = Vec::new();
+        repeat_reads(&x, &fns, &mut steps, &mut lines).unwrap();
+        assert_eq!(steps.iter().map(|s| st(s, "label")).collect::<Vec<_>>(), vec!["s1/policy-read-delete", "s1/policy-read"]);
+        // Never a create: it would make what the scrub deletes.
+        let mut steps = vec![x.step("s1", &delete("token-create")).unwrap()];
+        assert!(repeat_reads(&x, &fns, &mut steps, &mut lines).err().unwrap().to_string().contains("not a read the scrub can repeat"));
+        // Nor a write that declares no resource (2026-12-18 review: an action POST): its record's effects decide.
+        let mut steps = vec![x.step("s1", &delete("action")).unwrap()];
+        assert!(repeat_reads(&x, &fns, &mut steps, &mut lines).err().unwrap().to_string().contains("not a read the scrub can repeat"));
+        // An output the receipt records is used as recorded.
+        let outs = BTreeMap::from([("s1/policy-read".to_string(), BTreeMap::from([("id".to_string(), sv("p-42"))]))]);
+        let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Scrub(&outs) };
+        assert_eq!(x.step("s1", &delete("policy-read")).unwrap()["args"][0], sv("p-42"));
     }
 
     #[test]

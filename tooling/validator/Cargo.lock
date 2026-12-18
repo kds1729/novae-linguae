@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "nl-validator"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "anyhow",
  "base64",
@@ -1002,10 +1002,12 @@ dependencies = [
  "ed25519-dalek",
  "hkdf",
  "jsonschema",
+ "libc",
  "ml-kem",
  "proc-macro2",
  "quote",
  "rand_core 0.6.4",
+ "ring",
  "rustls",
  "serde",
  "serde_jcs",

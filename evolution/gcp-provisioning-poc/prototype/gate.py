@@ -16,6 +16,11 @@ fresh work directory (receipts and plans are published there, never into records
   8. audit the partial receipt        -> CLEAN
   9. provision, then provision again  -> the second run skips every existing, matching resource (idempotent)
  10. scrub and audit                  -> SCRUBBED, CLEAN
+ 11. provision --dry-run              -> lists what would run; nothing created, no receipt
+ 12. provision --parallel 4           -> PROVISIONED; every step's start and end in the progress log
+ 13. scrub without --confirm          -> refused before anything runs; scrub --dry-run lists the deletes
+ 14. scrub --keep s3                  -> SCRUBBED except the kept serving, which stands
+ 15. scrub the same receipt again     -> removes what was kept; audit CLEAN
 
 Run:  python3 -I gate.py [--port 18878] [--workdir <dir>] [--nl-provision <binary>]
 Exit 0 when every expectation holds; the first miss is printed with the command's output.
@@ -49,6 +54,7 @@ for _ in range(50):
 
 WORLD = ['--records', str(work), '--grant', 'net.write@127.0.0.1', '--grant', 'net.read@127.0.0.1', '--secret', 'cloud_token=test-token']
 PROVISION = ['provision', '--needs', addrs['needs'], '--plate', addrs['plate'], '--instance', addrs['instance']]
+CONFIRM = ['--confirm', 'proto/webshop/production']
 
 def nlp(*args):
     r = subprocess.run([A.nl_provision, *args, *WORLD], capture_output=True, text=True)
@@ -82,11 +88,11 @@ try:
     k = last_receipt('provisioning')
     rc, out = nlp('audit', '--receipt', k)
     expect(2, 'audit while it stands names every recorded resource', rc != 0 and 'LEFTOVER     10 resource(s)' in out, out)
-    rc, out = nlp('scrub', '--receipt', k)
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM)
     expect(3, 'scrub', rc == 0 and 'SCRUBBED' in out, out)
     rc, out = nlp('audit', '--receipt', k)
     expect(4, 'audit after scrub', rc == 0 and 'CLEAN' in out, out)
-    rc, out = nlp('scrub', '--receipt', k)
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM)
     expect(5, 'scrub again is idempotent', rc == 0 and 'nothing left to delete' in out, out)
 
     for p in work.glob('receipt-*.json'):
@@ -95,7 +101,7 @@ try:
     rc, out = nlp(*PROVISION)
     expect(6, 'provision stops at the mismatch, by name', rc != 0 and 'config-mismatch: s1/net-insert' in out and 'partial receipt' in out, out)
     k = last_receipt('provisioning')
-    rc, out = nlp('scrub', '--receipt', k)
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM)
     expect(7, 'scrub removes only what the run made', rc == 0 and 'leave     s1/net-delete' in out and 'SCRUBBED' in out, out)
     expect(7, 'the foreign network still stands', cloud('GET', 'networks/webshop-g1-api-network') == 200, '')
     rc, out = nlp('audit', '--receipt', k)
@@ -108,10 +114,45 @@ try:
     creates = sum(1 for l in out.splitlines() if l.startswith('done') and 'skipped' in l)
     expect(9, 'provision again skips what exists and matches', rc == 0 and 'PROVISIONED' in out and creates >= 8 and 'answered 409' not in out, out)
     k = last_receipt('provisioning')
-    rc, out = nlp('scrub', '--receipt', k)
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM)
     expect(10, 'scrub the second run', rc == 0 and 'SCRUBBED' in out, out)
     rc, out = nlp('audit', '--receipt', k)
     expect(10, 'audit after scrub', rc == 0 and 'CLEAN' in out, out)
+
+    for p in work.glob('receipt-*.json'):
+        p.unlink()
+    rc, out = nlp(*PROVISION, '--dry-run')
+    expect(11, 'dry run lists the steps and stops', rc == 0 and 'DRY-RUN' in out and 'would-run' in out and 'PLAN-SOUND' in out, out)
+    expect(11, 'nothing was created', cloud('GET', 'networks/webshop-g1-api-network') == 404 and not list(work.glob('receipt-*.json')), out)
+
+    progress = work / 'progress.jsonl'
+    rc, out = nlp(*PROVISION, '--parallel', '4', '--progress', str(progress))
+    expect(12, 'provision with four at a time', rc == 0 and 'PROVISIONED' in out, out)
+    events = [json.loads(l) for l in progress.read_text().splitlines()]
+    starts = {e['label'] for e in events if e['phase'] == 'start'}
+    ends = {e['label'] for e in events if e['phase'] in ('done', 'skipped')}
+    expect(12, 'every step reported its start and its end', starts and starts == ends, progress.read_text())
+    k = last_receipt('provisioning')
+
+    rc, out = nlp('scrub', '--receipt', k)
+    expect(13, 'scrub without --confirm is refused', rc != 0 and '--confirm proto/webshop/production' in out and 'nothing ran' in out, out)
+    rc, out = nlp('scrub', '--receipt', k, '--dry-run')
+    expect(13, 'scrub --dry-run lists the deletes', rc == 0 and 'DRY-RUN' in out and 'would-run' in out, out)
+    rc, out = nlp('audit', '--receipt', k)
+    expect(13, 'and everything still stands', rc != 0 and 'LEFTOVER     10 resource(s)' in out, out)
+
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM, '--keep', 's3', '--parallel', '4')
+    expect(14, 'scrub keeping s3', rc == 0 and 'keep      s3' in out and 'SCRUBBED' in out, out)
+    rc, out = nlp('audit', '--receipt', k)
+    still = [l for l in out.splitlines() if 'STILL' in l]
+    expect(14, 'only the kept serving stands', rc != 0 and len(still) == 1 and 'bucket' in still[0], out)
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM, '--keep', 's9')
+    expect(14, 'keeping a serving the receipt does not have is refused', rc != 0 and 'keep-unknown: s9' in out, out)
+
+    rc, out = nlp('scrub', '--receipt', k, *CONFIRM)
+    expect(15, 'scrub again removes what was kept', rc == 0 and 'SCRUBBED' in out, out)
+    rc, out = nlp('audit', '--receipt', k)
+    expect(15, 'audit after scrub', rc == 0 and 'CLEAN' in out, out)
     print("GATE MET  the worked example provisions, scrubs, and audits clean")
 finally:
     svc.terminate()

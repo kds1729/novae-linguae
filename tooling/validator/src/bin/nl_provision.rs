@@ -5,15 +5,24 @@
 //!
 //!   nl-provision plan --input <steps.json> [--wait-absent] [--out <plan.json>]
 //!   nl-provision run-plan --plan <plan.json> --records <dir> [--grant …] [--secret NAME=V] [--out <report.json>]
-//!   nl-provision provision --needs <needs_…> --plate <plate_…> --instance <inst_…> --records <dir> [--grant …] [--secret …]
-//!   nl-provision scrub --receipt <rcpt_…> --records <dir> [--grant …] [--secret …]
-//!   nl-provision audit --receipt <rcpt_…> --records <dir> [--grant …] [--secret …]
+//!   nl-provision provision --needs <needs_…> --plate <plate_…> --instance <inst_…> --records <dir> [--dry-run] [world]
+//!   nl-provision scrub --receipt <rcpt_…> --records <dir> (--confirm <lineage> | --dry-run) [--keep <serving>…] [world]
+//!   nl-provision audit --receipt <rcpt_…> --records <dir> [world]
+//!
+//!   world: [--grant …] [--secret NAME=V] [--parallel N] [--progress <file.jsonl>]
+//!
+//! Credentials an instance names (`"credentials": {"Bearer": {"source": "google-adc"}}`) are
+//! fetched by the run itself, before the first step and then before every call. Each step's start
+//! and end is printed to stderr as it happens (and appended to `--progress` as JSON lines). Ctrl-C
+//! stops new steps from starting and still writes the receipt; a second Ctrl-C exits at once.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use nl_validator::provision::{command, kitchen, planner};
+use nl_validator::provision::{command, credentials, kitchen, planner};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 #[derive(Parser)]
 #[command(name = "nl-provision", about = "Declarative infrastructure provisioning on Novae Linguae")]
@@ -34,6 +43,9 @@ enum Commands {
         /// Scrub mode: follow every delete with a wait until absent.
         #[arg(long)]
         wait_absent: bool,
+        /// Provision mode: a final wait until ready after every create no later step waits on.
+        #[arg(long)]
+        wait_ready_all: bool,
         /// Write the plan artifact here (default: print it).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -68,6 +80,9 @@ enum Commands {
         plate: String,
         #[arg(long)]
         instance: String,
+        /// Plan, check and observe; list what would run; no effect and no receipt.
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         world: WorldArgs,
     },
@@ -77,6 +92,15 @@ enum Commands {
     Scrub {
         #[arg(long)]
         receipt: String,
+        /// The receipt's lineage, typed out: deleting is protected. Not needed with --dry-run.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Leave this serving standing (repeatable); a delete that still depends on it is refused.
+        #[arg(long = "keep")]
+        keep: Vec<String>,
+        /// Plan, check and observe; list what would be deleted; no effect and no receipt.
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         world: WorldArgs,
     },
@@ -100,26 +124,123 @@ struct WorldArgs {
     /// An operator secret (`NAME=VALUE`) for `{{secret:NAME}}` placeholders, repeatable.
     #[arg(long = "secret")]
     secrets: Vec<String>,
+    /// How many independent steps may run at the same time (steps of one wave).
+    #[arg(long, default_value_t = 1)]
+    parallel: usize,
+    /// Append every step's start and end here, one JSON object per line, as it happens.
+    #[arg(long)]
+    progress: Option<PathBuf>,
 }
 
-/// Run `f` against the live world: the evaluator under the grants and secrets, the wall clock.
-fn with_world<T>(lib: &command::Library, w: &WorldArgs, f: impl FnOnce(&mut command::Env) -> Result<T>) -> Result<T> {
+/// Set by the first Ctrl-C (or SIGTERM): no new step starts, waits end, the receipt is written.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_signal(_: libc::c_int) {
+    // A second signal means "now": exit without the receipt.
+    if INTERRUPTED.swap(true, Ordering::SeqCst) {
+        unsafe { libc::_exit(130) };
+    }
+}
+
+fn install_interrupt_handler() {
+    #[cfg(unix)]
+    unsafe {
+        let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGINT, h);
+        libc::signal(libc::SIGTERM, h);
+    }
+}
+
+/// The credential sources the instance behind `inst_or_receipt` names (a receipt leads to its
+/// instance). A name supplied both ways is refused: one source per credential.
+fn credentials_for(lib: &command::Library, inst_or_receipt: &str, w: &WorldArgs) -> Result<Vec<(String, Box<dyn credentials::Source>)>> {
+    let mut rec = lib.all.get(inst_or_receipt).cloned().unwrap_or_default();
+    if let Some(i) = rec.get("instance").and_then(|i| i.as_str()) {
+        rec = lib.all.get(i).cloned().unwrap_or_default();
+    }
+    let sources = credentials::from_instance(&rec)?;
     let operator = parse_secrets(&w.secrets)?;
+    for (name, _) in &sources {
+        if operator.iter().any(|(n, _)| n == name) {
+            anyhow::bail!("credential `{name}` comes from the instance; do not also pass --secret {name}=…");
+        }
+    }
+    Ok(sources)
+}
+
+/// Run `f` against the live world: the evaluator under the grants, secrets and fetched
+/// credentials, the wall clock, live progress, and the interrupt flag.
+fn with_world<T>(
+    lib: &command::Library,
+    w: &WorldArgs,
+    creds: Vec<(String, Box<dyn credentials::Source>)>,
+    dry_run: bool,
+    f: impl FnOnce(&mut command::Env) -> Result<T>,
+) -> Result<T> {
+    let operator = parse_secrets(&w.secrets)?;
+    // The first fetch happens now, before any step: a missing login stops the run here.
+    for (name, src) in &creds {
+        src.token().map_err(|e| anyhow::anyhow!("credentials-unavailable: {name} from {}: {e:#} — nothing ran", src.describe()))?;
+        eprintln!("credentials {name} from {}", src.describe());
+    }
+    install_interrupt_handler();
     nl_validator::set_resolver(lib.bodies.clone());
     let grants = w.grants.clone();
-    let mut call = |body: &serde_json::Value, args: &[serde_json::Value], run_secrets: &[(String, String)]| -> Result<serde_json::Value> {
+    let call = |body: &serde_json::Value, args: &[serde_json::Value], run_secrets: &[(String, String)]| -> Result<serde_json::Value> {
+        let mut fetched = Vec::with_capacity(creds.len());
+        for (name, src) in &creds {
+            fetched.push((name.clone(), src.token().map_err(|e| anyhow::anyhow!("credentials-unavailable: {name} from {}: {e:#}", src.describe()))?));
+        }
         nl_validator::set_effect_grants(grants.iter().cloned());
-        nl_validator::set_effect_secrets(operator.iter().cloned().chain(run_secrets.iter().cloned()));
+        nl_validator::set_effect_secrets(operator.iter().cloned().chain(fetched).chain(run_secrets.iter().cloned()));
         let r = nl_validator::eval_body(body, args);
         nl_validator::clear_effects();
         r
     };
-    let mut sleep = |n: u64| std::thread::sleep(std::time::Duration::from_secs(n));
-    let mut secret = kitchen::os_secret;
+    // Sleep in one-second slices so an interrupt ends a wait promptly.
+    let sleep = |n: u64| {
+        for _ in 0..n {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    };
+    let progress = match &w.progress {
+        Some(p) => Some(Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p)?)),
+        None => None,
+    };
+    let event = |e: &kitchen::Event| {
+        let when = command::utc_now();
+        eprintln!("{when} {:<8} {:<52} {}", e.phase.to_uppercase(), e.label, e.detail);
+        if let Some(f) = &progress {
+            use std::io::Write;
+            let line = serde_json::json!({ "time": when, "index": e.index, "label": e.label, "phase": e.phase, "detail": e.detail });
+            let mut f = f.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    };
+    let interrupted = || INTERRUPTED.load(Ordering::SeqCst);
+    let bodies = lib.bodies.clone();
+    let init_thread = move || nl_validator::set_resolver(bodies.clone());
+    let world = kitchen::World {
+        call: &call,
+        sleep: &sleep,
+        secret: &kitchen::os_secret,
+        event: &event,
+        interrupted: &interrupted,
+        init_thread: &init_thread,
+        parallel: w.parallel.max(1),
+    };
     let mut now = command::utc_now;
-    let mut env = command::Env { world: kitchen::World { call: &mut call, sleep: &mut sleep, secret: &mut secret }, now: &mut now };
+    let mut env = command::Env { world, now: &mut now, dry_run };
     let r = f(&mut env);
     nl_validator::clear_resolver();
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        eprintln!("INTERRUPTED  no new step started after the interrupt; the receipt records where the run stopped");
+    }
     r
 }
 
@@ -134,6 +255,15 @@ fn finish(o: command::Outcome, w: &WorldArgs, stem: &str) -> Result<()> {
     }
     // File names carry a short prefix of the record's own address, so reruns never overwrite.
     let short = |v: &serde_json::Value| v["hash"].as_str().and_then(|h| h.split_once('_')).map(|(_, x)| x[..8].to_string()).unwrap_or_default();
+    if o.receipt.is_null() {
+        // A dry run: nothing ran and there is no receipt; the checked plan is kept for review.
+        if o.plan.get("steps").is_some() {
+            let name = format!("plan-{stem}-{}.json", short(&o.plan));
+            publish(&w.records, &name, &o.plan)?;
+            println!("plan       {} -> {}", o.plan["hash"].as_str().unwrap_or(""), w.records.join(name).display());
+        }
+        return Ok(());
+    }
     if o.plan.get("steps").is_some() {
         publish(&w.records, &format!("plan-{stem}-{}.json", short(&o.plan)), &o.plan)?;
     }
@@ -166,17 +296,16 @@ pub fn run_plan_live(
     operator_secrets: &[(String, String)],
 ) -> Result<kitchen::RunReport> {
     nl_validator::set_resolver(bodies.clone());
-    let mut call = |body: &serde_json::Value, args: &[serde_json::Value], run_secrets: &[(String, String)]| -> Result<serde_json::Value> {
+    let call = |body: &serde_json::Value, args: &[serde_json::Value], run_secrets: &[(String, String)]| -> Result<serde_json::Value> {
         nl_validator::set_effect_grants(grants.iter().cloned());
         nl_validator::set_effect_secrets(operator_secrets.iter().cloned().chain(run_secrets.iter().cloned()));
         let r = nl_validator::eval_body(body, args);
         nl_validator::clear_effects();
         r
     };
-    let mut sleep = |n: u64| std::thread::sleep(std::time::Duration::from_secs(n));
-    let mut secret = kitchen::os_secret;
-    let mut world = kitchen::World { call: &mut call, sleep: &mut sleep, secret: &mut secret };
-    let r = kitchen::run_plan(plan, records, bodies, false, &mut world);
+    let sleep = |n: u64| std::thread::sleep(std::time::Duration::from_secs(n));
+    let world = kitchen::World::new(&call, &sleep, &kitchen::os_secret);
+    let r = kitchen::run_plan(plan, records, bodies, false, &world);
     nl_validator::clear_resolver();
     r
 }
@@ -194,9 +323,9 @@ fn report_json(rep: &kitchen::RunReport) -> serde_json::Value {
 
 fn run() -> Result<()> {
     match Cli::parse().command {
-        Commands::Plan { input, wait_absent, out } => {
+        Commands::Plan { input, wait_absent, wait_ready_all, out } => {
             let v = nl_validator::read_json(&input)?;
-            let planned = planner::plan(&planner::PlanInput::from_json(&v, wait_absent)?)?;
+            let planned = planner::plan(&planner::PlanInput::from_json(&v, wait_absent, wait_ready_all)?)?;
             for l in &planned.lines {
                 eprintln!("{l}");
             }
@@ -230,19 +359,28 @@ fn run() -> Result<()> {
                 Some(f) => Err(anyhow::anyhow!("STOPPED      {}", f.detail)),
             }
         }
-        Commands::Provision { needs, plate, instance, world } => {
+        Commands::Provision { needs, plate, instance, dry_run, world } => {
             let lib = command::Library::load(&world.records)?;
-            let o = with_world(&lib, &world, |env| command::provision(&lib, &needs, &plate, &instance, env))?;
+            let creds = credentials_for(&lib, &instance, &world)?;
+            let o = with_world(&lib, &world, creds, dry_run, |env| command::provision(&lib, &needs, &plate, &instance, env))?;
             finish(o, &world, &stem(&lib, &instance, ""))
         }
-        Commands::Scrub { receipt, world } => {
+        Commands::Scrub { receipt, confirm, keep, dry_run, world } => {
             let lib = command::Library::load(&world.records)?;
-            let o = with_world(&lib, &world, |env| command::scrub(&lib, &receipt, env))?;
+            if !dry_run {
+                let lineage = lib.all.get(&receipt).and_then(|r| r.get("lineage")).and_then(|l| l.as_str()).unwrap_or("").to_string();
+                if confirm.as_deref() != Some(lineage.as_str()) {
+                    anyhow::bail!("scrub deletes: confirm with --confirm {lineage} (the receipt's lineage), or look first with --dry-run — nothing ran");
+                }
+            }
+            let creds = credentials_for(&lib, &receipt, &world)?;
+            let o = with_world(&lib, &world, creds, dry_run, |env| command::scrub(&lib, &receipt, &keep, env))?;
             finish(o, &world, &stem(&lib, &receipt, "-scrub"))
         }
         Commands::Audit { receipt, world } => {
             let lib = command::Library::load(&world.records)?;
-            let (lines, leftovers) = with_world(&lib, &world, |env| command::audit(&lib, &receipt, env))?;
+            let creds = credentials_for(&lib, &receipt, &world)?;
+            let (lines, leftovers) = with_world(&lib, &world, creds, false, |env| command::audit(&lib, &receipt, env))?;
             for l in &lines {
                 println!("{l}");
             }
