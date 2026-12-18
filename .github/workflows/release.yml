@@ -1,7 +1,8 @@
 name: release
 
 # Prebuilt `nl-validator` binaries, so a stranger does not need a Rust toolchain to follow
-# QUICKSTART.md. Triggered by a `v*` tag (or by hand); attaches the binaries to a GitHub Release.
+# QUICKSTART.md, and `nl-provision`, so a deployment can pin a released version. Triggered by a
+# `v*` tag (or by hand); attaches the binaries to a GitHub Release.
 #   linux/x86_64  — fully static (musl), runs on any distro
 #   macOS/arm64   — the Apple-silicon default
 on:
@@ -19,10 +20,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            asset: nl-validator-x86_64-linux
+            suffix: x86_64-linux
           - os: macos-15
             target: aarch64-apple-darwin
-            asset: nl-validator-aarch64-macos
+            suffix: aarch64-macos
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -42,20 +43,24 @@ jobs:
           unzip -q z3.zip && sudo cp z3-4.16.0-arm64-osx-15.7.3/bin/z3 /usr/local/bin/z3 && z3 --version
       - name: build
         working-directory: tooling/validator
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin nl-validator
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin nl-validator --bin nl-provision
       - name: test
         working-directory: tooling/validator
         run: cargo test --release --locked --target ${{ matrix.target }}
       - name: package
         run: |
-          cp tooling/validator/target/${{ matrix.target }}/release/nl-validator ${{ matrix.asset }}
-          shasum -a 256 ${{ matrix.asset }} > ${{ matrix.asset }}.sha256
+          for bin in nl-validator nl-provision; do
+            cp tooling/validator/target/${{ matrix.target }}/release/$bin $bin-${{ matrix.suffix }}
+            shasum -a 256 $bin-${{ matrix.suffix }} > $bin-${{ matrix.suffix }}.sha256
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
+          name: binaries-${{ matrix.suffix }}
           path: |
-            ${{ matrix.asset }}
-            ${{ matrix.asset }}.sha256
+            nl-validator-${{ matrix.suffix }}
+            nl-validator-${{ matrix.suffix }}.sha256
+            nl-provision-${{ matrix.suffix }}
+            nl-provision-${{ matrix.suffix }}.sha256
 
   release:
     needs: build
