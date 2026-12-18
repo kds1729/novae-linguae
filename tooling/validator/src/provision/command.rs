@@ -1012,8 +1012,9 @@ fn receipt_step_outputs(receipt: &J, servs: &[Serving]) -> BTreeMap<String, BTre
 
 /// A retire step that reads an output the receipt does not record (2026-12-18: a run stopped after
 /// creating a Grafana policy, before reading its id back): the scrub repeats the read that produces
-/// it. Only a read: a create would make what the scrub is deleting.
-fn repeat_reads(ex: &Expander, steps: &mut Vec<J>, lines: &mut Vec<String>) -> Result<()> {
+/// it. Only a read: an operation whose record declares no effect but `net.read` (a create would make what the
+/// scrub is deleting; any other write would be repeated).
+fn repeat_reads(ex: &Expander, fns: &HashMap<String, J>, steps: &mut Vec<J>, lines: &mut Vec<String>) -> Result<()> {
     let mut i = 0;
     while i < steps.len() {
         for dep in planner::data_dependencies(&steps[i]) {
@@ -1026,7 +1027,13 @@ fn repeat_reads(ex: &Expander, steps: &mut Vec<J>, lines: &mut Vec<String>) -> R
                 .into_iter()
                 .find(|o| st(o, "id") == op)
                 .ok_or_else(|| anyhow!("binding-unresolved({dsid}): the receipt records no output of {op}, and the recipe has no operation {op}"))?;
-            if arr(&o, "refinements").iter().any(|r| st(r, "kind") == "ensures") {
+            let effects: Vec<String> = fns
+                .get(&st(&o, "target"))
+                .and_then(|r| r.pointer("/signature/effects"))
+                .and_then(|e| e.as_array())
+                .map(|e| e.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_else(|| vec!["unknown".into()]);
+            if arr(&o, "refinements").iter().any(|r| st(r, "kind") == "ensures") || effects.iter().any(|e| e != "net.read") {
                 bail!("binding-unresolved({dsid}): the receipt records no output of {op}, and {op} is not a read the scrub can repeat");
             }
             lines.push(format!("read      {dep} — repeated: the receipt records none of its outputs"));
@@ -1118,7 +1125,7 @@ pub fn scrub(lib: &Library, receipt_addr: &str, keep: &[String], env: &mut Env) 
         }
     }
 
-    repeat_reads(&ex, &mut steps, &mut lines)?;
+    repeat_reads(&ex, &lib.fns, &mut steps, &mut lines)?;
 
     // Cross-serving order, reversed: a serving that required another's resource retires first.
     // Only the create steps' resource keys matter here, and those ground from names, never from
@@ -1390,19 +1397,26 @@ mod tests {
             { "id": "policy-read", "target": "list", "args": [input("network")], "outputs": [{ "name": "id", "path": ["id"] }],
               "refinements": [{ "kind": "requires", "resource": { "class": "policy", "key": [input("network")] }, "state": "ready" }] },
             { "id": "token-create", "target": "mint", "args": [out("policy-read")], "outputs": [{ "name": "id", "path": ["id"] }],
-              "refinements": [{ "kind": "ensures", "resource": { "class": "token", "key": [input("network")] }, "state": "exists" }] } ] });
+              "refinements": [{ "kind": "ensures", "resource": { "class": "token", "key": [input("network")] }, "state": "exists" }] },
+            { "id": "action", "target": "post", "args": [], "outputs": [{ "name": "id", "path": ["id"] }], "refinements": [] } ] });
         let outs = BTreeMap::new();
         let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Scrub(&outs) };
         let delete = |op: &str| json!({ "id": format!("{op}-delete"), "target": "delete", "args": [out(op)], "refinements": [] });
+        let effects = |e: &[&str]| json!({ "signature": { "effects": e } });
+        let fns = HashMap::from([("list".to_string(), effects(&["net.read"])), ("mint".to_string(), effects(&["net.write"])),
+                                 ("post".to_string(), effects(&["net.read", "net.write"]))]);
         // An output the receipt lacks is a run-time argument, and the read that produces it joins the plan.
         let mut steps = vec![x.step("s1", &delete("policy-read")).unwrap()];
         assert_eq!(steps[0]["args"][0], json!({ "kind": "variant", "tag": "Later", "payload": sv("s1/policy-read.id") }));
         let mut lines = Vec::new();
-        repeat_reads(&x, &mut steps, &mut lines).unwrap();
+        repeat_reads(&x, &fns, &mut steps, &mut lines).unwrap();
         assert_eq!(steps.iter().map(|s| st(s, "label")).collect::<Vec<_>>(), vec!["s1/policy-read-delete", "s1/policy-read"]);
         // Never a create: it would make what the scrub deletes.
         let mut steps = vec![x.step("s1", &delete("token-create")).unwrap()];
-        assert!(repeat_reads(&x, &mut steps, &mut lines).err().unwrap().to_string().contains("not a read the scrub can repeat"));
+        assert!(repeat_reads(&x, &fns, &mut steps, &mut lines).err().unwrap().to_string().contains("not a read the scrub can repeat"));
+        // Nor a write that declares no resource (2026-12-18 review: an action POST): its record's effects decide.
+        let mut steps = vec![x.step("s1", &delete("action")).unwrap()];
+        assert!(repeat_reads(&x, &fns, &mut steps, &mut lines).err().unwrap().to_string().contains("not a read the scrub can repeat"));
         // An output the receipt records is used as recorded.
         let outs = BTreeMap::from([("s1/policy-read".to_string(), BTreeMap::from([("id".to_string(), sv("p-42"))]))]);
         let x = Expander { by_id: BTreeMap::from([("s1".to_string(), &s)]), wires: WireMap::new(), source: Source::Scrub(&outs) };

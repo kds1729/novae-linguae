@@ -219,7 +219,7 @@ fn oauth_token(name: &str) -> Result<String> {
     let (status, body) = http_roundtrip("POST", &cfg.token_url, &headers, Some(&form))
         .with_context(|| format!("oauth token exchange for `{name}` at {}", cfg.token_url))?;
     if status != 200 {
-        bail!("oauth token endpoint for `{name}` answered {status}: {}", &body[..body.len().min(200)]);
+        bail!("oauth token endpoint for `{name}` answered {status}: {}", body.chars().take(200).collect::<String>());
     }
     let parsed: J = serde_json::from_str(&body)
         .map_err(|e| anyhow!("oauth token endpoint for `{name}` returned non-JSON: {e}"))?;

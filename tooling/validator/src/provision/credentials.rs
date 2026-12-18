@@ -180,7 +180,7 @@ pub fn from_adc_json(creds: &J, post: &dyn Fn(&str, &str) -> Result<(i128, Strin
     let (status, body) = with_retries(&|| post(&url, &form))?;
     if status != 200 {
         // The body of a refused exchange names the reason (e.g. invalid_grant: the login expired).
-        bail!("the token endpoint answered {status}: {}", &body[..body.len().min(200)]);
+        bail!("the token endpoint answered {status}: {}", body.chars().take(200).collect::<String>());
     }
     parse_token_response(&body)
 }
