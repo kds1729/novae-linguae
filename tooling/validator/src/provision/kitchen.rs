@@ -112,7 +112,10 @@ pub struct Event {
 }
 
 /// A status the class declares as meaning absent (2026-12-17: Cloud SQL answers 403, not 404, for a
-/// database of a deleted instance), checked before a 401/403 is taken as refused credentials.
+/// database of a deleted instance), checked before a 401/403 is taken as refused credentials. Honoured
+/// by pre-checks and by waits for absence only: a wait for `exists` or `ready` that is answered 403 is
+/// refused credentials (2026-12-21: a missing permission otherwise read as "not created yet" and the
+/// run waited out the probe's limit).
 pub fn absent_status(decl: &J, result: &J) -> Option<i64> {
     let s = auth_rejected(result).or_else(|| decode_result(result).0)?;
     decl.get("absent_on").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|x| x.as_i64() == Some(s))).then_some(s)
@@ -854,8 +857,10 @@ fn run_wait(step: &J, idx: usize, l: &str, records: &BTreeMap<String, J>, bodies
     let mut polls = 0u32;
     let poll = || -> Result<(i64, Option<&'static str>)> {
         let result = read_retrying(world, idx, l, body, &args)?;
-        if let Some(s) = absent_status(step, &result) {
-            return Ok((s, Some("absent")));
+        if until == "absent" {
+            if let Some(s) = absent_status(step, &result) {
+                return Ok((s, Some("absent")));
+            }
         }
         if let Some(s) = auth_rejected(&result) {
             return Err(credentials_rejected(l, &name, s));
@@ -1884,6 +1889,24 @@ mod tests {
         plan["assume"] = json!([{ "resource": res("db", "db"), "state": "exists" }]);
         let rep = run_plan(&plan, &f.records, &f.bodies, true, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
         assert!(rep.first_failure().unwrap().detail.contains("credentials"), "{:?}", rep.steps);
+    }
+
+    #[test]
+    fn a_status_the_class_declares_absent_is_refused_credentials_in_a_wait_for_ready() {
+        let f = fixture();
+        let polls = AtomicU64::new(0);
+        let call = |_: &J, _: &[J], _: &[(String, String)]| -> Result<J> {
+            polls.fetch_add(1, Ordering::SeqCst);
+            Ok(http(403, "{}"))
+        };
+        let step = json!({ "kind": "wait", "label": "wait/db/db", "resource": res("db", "db"), "until": "ready",
+            "probe": { "target": f.get, "args": [s("db")] }, "ready_when": { "path": ["state"], "equals": s("RUNNABLE") },
+            "absent_on": [403], "interval_seconds": 5, "limit_seconds": 600 });
+        let mut plan = one_step(step);
+        plan["assume"] = json!([{ "resource": res("db", "db"), "state": "exists" }]);
+        let rep = run_plan(&plan, &f.records, &f.bodies, true, &World::new(&call, &quiet_sleep, &fixed_secret)).unwrap();
+        assert!(rep.first_failure().unwrap().detail.contains("credentials"), "{:?}", rep.steps);
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "failed on the first answer, not at the limit");
     }
 
     #[test]
